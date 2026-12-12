@@ -12,6 +12,16 @@ export const DEFAULT_META_CPS = 5; // CPS base padrão de R$ 5,00 por seguidor
 
 const CLIENT_CONFIGS_STORAGE_KEY = 'dashtf_client_health_configs_v1';
 const LEGACY_CPL_STORAGE_KEY = 'dashtf_account_settings_cache';
+const CLIENT_CONFIGS_FRESH_TTL_MS = 60 * 1000; // 60s em memória + deduplicação de chamadas concorrentes
+
+let inMemoryConfigsCache: Record<string, ClientHealthConfig> | null = null;
+let lastSupabaseConfigsFetchAt = 0;
+let inFlightConfigsPromise: Promise<Record<string, ClientHealthConfig>> | null = null;
+
+export function invalidateClientConfigsFreshness(): void {
+  lastSupabaseConfigsFetchAt = 0;
+  inFlightConfigsPromise = null;
+}
 
 /**
  * Normaliza e valida URLs de Projetos/Chats no Claude (ou links externos válidos).
@@ -172,120 +182,147 @@ export function getClientConfigSync(accountId: string): ClientHealthConfig {
 
 /**
  * Busca todas as configurações de saúde/projeto dos clientes no Supabase (`account_settings`),
- * com degradação graciosa caso as novas colunas ainda não tenham sido migradas no banco.
+ * com deduplicação de requisições concorrentes, cache em memória (60s) e degradação graciosa.
  */
-export async function fetchAllClientConfigs(): Promise<Record<string, ClientHealthConfig>> {
-  const merged = getClientConfigsCacheSync();
-
-  try {
-    const { data, error } = await supabase
-      .from('account_settings')
-      .select(
-        'account_id, display_name, bm_id, bm_name, manager_name, goals_project_name, goals_synced_at, payment_mode, meta_cpl, meta_cps, alert_days_threshold, claude_project_url, updated_at'
-      );
-
-    if (!error && Array.isArray(data)) {
-      data.forEach((row: any) => {
-        const normId = normalizeAccountId(row.account_id);
-        if (!normId) return;
-        const base = merged[normId] || createDefaultClientConfig(normId);
-        merged[normId] = {
-          ...base,
-          account_id: normId,
-          display_name: row.display_name || base.display_name,
-          bm_id: row.bm_id || base.bm_id,
-          bm_name: row.bm_name || base.bm_name,
-          manager_name:
-            row.manager_name !== undefined ? row.manager_name?.trim() || null : base.manager_name ?? null,
-          goals_project_name:
-            row.goals_project_name !== undefined
-              ? row.goals_project_name?.trim() || null
-              : base.goals_project_name ?? null,
-          goals_synced_at: row.goals_synced_at || base.goals_synced_at || null,
-          payment_mode: row.payment_mode ? sanitizePaymentMode(row.payment_mode) : base.payment_mode,
-          meta_cpl: row.meta_cpl !== null && row.meta_cpl !== undefined ? sanitizePositiveNumber(row.meta_cpl) : base.meta_cpl,
-          meta_cps: row.meta_cps !== null && row.meta_cps !== undefined ? sanitizePositiveNumber(row.meta_cps) : base.meta_cps,
-          alert_days_threshold:
-            row.alert_days_threshold !== null && row.alert_days_threshold !== undefined
-              ? sanitizeAlertDays(row.alert_days_threshold)
-              : base.alert_days_threshold,
-          claude_project_url:
-            row.claude_project_url !== undefined
-              ? normalizeClaudeProjectUrl(row.claude_project_url)
-              : base.claude_project_url,
-          updated_at: row.updated_at || base.updated_at
-        };
-      });
-      writeLocalConfigsMap(merged);
-      return merged;
-    }
-
-    // Fallback se a tabela ainda não tiver as colunas novas (manager_name / goals_*)
-    if (error) {
-      const errMsg = `${error.code || ''} ${error.message || ''}`;
-      if (errMsg.includes('42703') || errMsg.includes('PGRST204') || errMsg.toLowerCase().includes('column')) {
-        const prevSchemaRes = await supabase
-          .from('account_settings')
-          .select(
-            'account_id, display_name, bm_id, bm_name, payment_mode, meta_cpl, meta_cps, alert_days_threshold, claude_project_url, updated_at'
-          );
-
-        if (!prevSchemaRes.error && Array.isArray(prevSchemaRes.data)) {
-          prevSchemaRes.data.forEach((row: any) => {
-            const normId = normalizeAccountId(row.account_id);
-            if (!normId) return;
-            const base = merged[normId] || createDefaultClientConfig(normId);
-            merged[normId] = {
-              ...base,
-              account_id: normId,
-              display_name: row.display_name || base.display_name,
-              bm_id: row.bm_id || base.bm_id,
-              bm_name: row.bm_name || base.bm_name,
-              payment_mode: row.payment_mode ? sanitizePaymentMode(row.payment_mode) : base.payment_mode,
-              meta_cpl: row.meta_cpl !== null && row.meta_cpl !== undefined ? sanitizePositiveNumber(row.meta_cpl) : base.meta_cpl,
-              meta_cps: row.meta_cps !== null && row.meta_cps !== undefined ? sanitizePositiveNumber(row.meta_cps) : base.meta_cps,
-              alert_days_threshold:
-                row.alert_days_threshold !== null && row.alert_days_threshold !== undefined
-                  ? sanitizeAlertDays(row.alert_days_threshold)
-                  : base.alert_days_threshold,
-              claude_project_url:
-                row.claude_project_url !== undefined
-                  ? normalizeClaudeProjectUrl(row.claude_project_url)
-                  : base.claude_project_url,
-              updated_at: row.updated_at || base.updated_at
-            };
-          });
-          writeLocalConfigsMap(merged);
-          return merged;
-        }
-
-        const legacyRes = await supabase
-          .from('account_settings')
-          .select('account_id, meta_cpl, updated_at');
-
-        if (!legacyRes.error && Array.isArray(legacyRes.data)) {
-          legacyRes.data.forEach((row: any) => {
-            const normId = normalizeAccountId(row.account_id);
-            if (!normId) return;
-            const base = merged[normId] || createDefaultClientConfig(normId);
-            const cpl = sanitizePositiveNumber(row.meta_cpl);
-            merged[normId] = {
-              ...base,
-              meta_cpl: cpl !== null ? cpl : base.meta_cpl,
-              updated_at: row.updated_at || base.updated_at
-            };
-          });
-          writeLocalConfigsMap(merged);
-        }
-      } else {
-        console.warn('Supabase account_settings indisponível (usando cache local):', error.message);
-      }
-    }
-  } catch (err: any) {
-    console.warn('Exceção ao carregar client_health_configs (usando cache local):', err?.message || err);
+export async function fetchAllClientConfigs(
+  force = false
+): Promise<Record<string, ClientHealthConfig>> {
+  const now = Date.now();
+  if (!force && inMemoryConfigsCache && now - lastSupabaseConfigsFetchAt < CLIENT_CONFIGS_FRESH_TTL_MS) {
+    return inMemoryConfigsCache;
   }
 
-  return merged;
+  if (!force && inFlightConfigsPromise) {
+    return inFlightConfigsPromise;
+  }
+
+  const runFetch = async (): Promise<Record<string, ClientHealthConfig>> => {
+    const merged = getClientConfigsCacheSync();
+
+    try {
+      const { data, error } = await supabase
+        .from('account_settings')
+        .select(
+          'account_id, display_name, bm_id, bm_name, manager_name, goals_project_name, goals_synced_at, payment_mode, meta_cpl, meta_cps, alert_days_threshold, claude_project_url, updated_at'
+        );
+
+      if (!error && Array.isArray(data)) {
+        data.forEach((row: any) => {
+          const normId = normalizeAccountId(row.account_id);
+          if (!normId) return;
+          const base = merged[normId] || createDefaultClientConfig(normId);
+          merged[normId] = {
+            ...base,
+            account_id: normId,
+            display_name: row.display_name || base.display_name,
+            bm_id: row.bm_id || base.bm_id,
+            bm_name: row.bm_name || base.bm_name,
+            manager_name:
+              row.manager_name !== undefined ? row.manager_name?.trim() || null : base.manager_name ?? null,
+            goals_project_name:
+              row.goals_project_name !== undefined
+                ? row.goals_project_name?.trim() || null
+                : base.goals_project_name ?? null,
+            goals_synced_at: row.goals_synced_at || base.goals_synced_at || null,
+            payment_mode: row.payment_mode ? sanitizePaymentMode(row.payment_mode) : base.payment_mode,
+            meta_cpl: row.meta_cpl !== null && row.meta_cpl !== undefined ? sanitizePositiveNumber(row.meta_cpl) : base.meta_cpl,
+            meta_cps: row.meta_cps !== null && row.meta_cps !== undefined ? sanitizePositiveNumber(row.meta_cps) : base.meta_cps,
+            alert_days_threshold:
+              row.alert_days_threshold !== null && row.alert_days_threshold !== undefined
+                ? sanitizeAlertDays(row.alert_days_threshold)
+                : base.alert_days_threshold,
+            claude_project_url:
+              row.claude_project_url !== undefined
+                ? normalizeClaudeProjectUrl(row.claude_project_url)
+                : base.claude_project_url,
+            updated_at: row.updated_at || base.updated_at
+          };
+        });
+        writeLocalConfigsMap(merged);
+        inMemoryConfigsCache = merged;
+        lastSupabaseConfigsFetchAt = Date.now();
+        return merged;
+      }
+
+      // Fallback se a tabela ainda não tiver as colunas novas (manager_name / goals_*)
+      if (error) {
+        const errMsg = `${error.code || ''} ${error.message || ''}`;
+        if (errMsg.includes('42703') || errMsg.includes('PGRST204') || errMsg.toLowerCase().includes('column')) {
+          const prevSchemaRes = await supabase
+            .from('account_settings')
+            .select(
+              'account_id, display_name, bm_id, bm_name, payment_mode, meta_cpl, meta_cps, alert_days_threshold, claude_project_url, updated_at'
+            );
+
+          if (!prevSchemaRes.error && Array.isArray(prevSchemaRes.data)) {
+            prevSchemaRes.data.forEach((row: any) => {
+              const normId = normalizeAccountId(row.account_id);
+              if (!normId) return;
+              const base = merged[normId] || createDefaultClientConfig(normId);
+              merged[normId] = {
+                ...base,
+                account_id: normId,
+                display_name: row.display_name || base.display_name,
+                bm_id: row.bm_id || base.bm_id,
+                bm_name: row.bm_name || base.bm_name,
+                payment_mode: row.payment_mode ? sanitizePaymentMode(row.payment_mode) : base.payment_mode,
+                meta_cpl: row.meta_cpl !== null && row.meta_cpl !== undefined ? sanitizePositiveNumber(row.meta_cpl) : base.meta_cpl,
+                meta_cps: row.meta_cps !== null && row.meta_cps !== undefined ? sanitizePositiveNumber(row.meta_cps) : base.meta_cps,
+                alert_days_threshold:
+                  row.alert_days_threshold !== null && row.alert_days_threshold !== undefined
+                    ? sanitizeAlertDays(row.alert_days_threshold)
+                    : base.alert_days_threshold,
+                claude_project_url:
+                  row.claude_project_url !== undefined
+                    ? normalizeClaudeProjectUrl(row.claude_project_url)
+                    : base.claude_project_url,
+                updated_at: row.updated_at || base.updated_at
+              };
+            });
+            writeLocalConfigsMap(merged);
+            inMemoryConfigsCache = merged;
+            lastSupabaseConfigsFetchAt = Date.now();
+            return merged;
+          }
+
+          const legacyRes = await supabase
+            .from('account_settings')
+            .select('account_id, meta_cpl, updated_at');
+
+          if (!legacyRes.error && Array.isArray(legacyRes.data)) {
+            legacyRes.data.forEach((row: any) => {
+              const normId = normalizeAccountId(row.account_id);
+              if (!normId) return;
+              const base = merged[normId] || createDefaultClientConfig(normId);
+              const cpl = sanitizePositiveNumber(row.meta_cpl);
+              merged[normId] = {
+                ...base,
+                meta_cpl: cpl !== null ? cpl : base.meta_cpl,
+                updated_at: row.updated_at || base.updated_at
+              };
+            });
+            writeLocalConfigsMap(merged);
+            inMemoryConfigsCache = merged;
+            lastSupabaseConfigsFetchAt = Date.now();
+          }
+        } else {
+          console.warn('Supabase account_settings indisponível (usando cache local):', error.message);
+        }
+      }
+    } catch (err: any) {
+      console.warn('Exceção ao carregar client_health_configs (usando cache local):', err?.message || err);
+    }
+
+    inMemoryConfigsCache = merged;
+    lastSupabaseConfigsFetchAt = Date.now();
+    return merged;
+  };
+
+  inFlightConfigsPromise = runFetch().finally(() => {
+    inFlightConfigsPromise = null;
+  });
+
+  return inFlightConfigsPromise;
 }
 
 /**
@@ -344,9 +381,11 @@ export async function upsertClientConfig(
     updated_at: now
   };
 
-  // 1. Atualização otimista no cache local
+  // 1. Atualização otimista no cache local e em memória
   all[normId] = updated;
   writeLocalConfigsMap(all);
+  inMemoryConfigsCache = all;
+  lastSupabaseConfigsFetchAt = Date.now();
 
   // 2. Mantém retrocompatibilidade com caches legados de CPL e overrides Pré-pago/Pós-pago
   if (partial.meta_cpl !== undefined) {

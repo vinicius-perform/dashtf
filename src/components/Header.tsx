@@ -84,7 +84,7 @@ export const Header: React.FC<HeaderProps> = ({
           <p className="text-xs text-zinc-500 mt-0.5">
             {activeTab === 'gerenciador'
               ? `Saúde das contas em tempo real • Última atualização: ${displayTimestamp}`
-              : 'Conecte seu Facebook, selecione as contas monitoradas e configure links do Claude'}
+              : 'Conecte seu Facebook e gerencie as contas monitoradas na Torre de Controle'}
           </p>
         </div>
 

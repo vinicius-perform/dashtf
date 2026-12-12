@@ -1,4 +1,12 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, {
+  useState,
+  useEffect,
+  useCallback,
+  useMemo,
+  useRef,
+  useDeferredValue,
+  Suspense
+} from 'react';
 import {
   AlertTriangle,
   ArrowUpDown,
@@ -11,12 +19,10 @@ import {
   ExternalLink,
   Flame,
   Instagram,
-  Link2,
   MessageSquare,
   PauseCircle,
   Search,
   Settings2,
-  Sparkles,
   Target,
   User,
   UserPlus,
@@ -32,10 +38,12 @@ import {
   MetaConfig
 } from '../types/meta';
 import { DateRange } from './DateRangePicker';
-import { ClientConfigModal } from './ClientConfigModal';
 import {
+  buildControlTowerSnapshotKey,
   evaluateAccountHealth,
   fetchCarteiraAccounts,
+  getControlTowerSnapshot,
+  saveControlTowerSnapshot,
   sortByHealthPriority
 } from '../services/carteiraEngine';
 import { getAccountStatusInfo, getSavedMetaConfig } from '../services/metaDataEngine';
@@ -46,6 +54,10 @@ import {
   getClientConfigsCacheSync
 } from '../services/clientConfigService';
 import { formatCurrency, formatNumber } from '../utils/formatters';
+
+const ClientConfigModal = React.lazy(() =>
+  import('./ClientConfigModal').then(m => ({ default: m.ClientConfigModal }))
+);
 
 const SELECTED_MANAGER_STORAGE_KEY = 'dashtf_selected_manager_v1';
 
@@ -90,8 +102,21 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
 
   // Filtros rápidos, Gestor, BM, ordenação e busca
   const [quickFilter, setQuickFilter] = useState<QuickFilter>('all');
-  const [clientConfigsMap, setClientConfigsMap] = useState<Record<string, ClientHealthConfig>>(() =>
-    getClientConfigsCacheSync()
+  const initialConfigsCache = useMemo(() => getClientConfigsCacheSync(), []);
+  const [clientConfigsMap, setClientConfigsMap] = useState<Record<string, ClientHealthConfig>>(
+    initialConfigsCache
+  );
+  const [isConfigsReady, setIsConfigsReady] = useState<boolean>(
+    Object.keys(initialConfigsCache).length > 0
+  );
+  const hasExplicitManagerPrefRef = useRef<boolean>(
+    (() => {
+      try {
+        return Boolean(localStorage.getItem(SELECTED_MANAGER_STORAGE_KEY));
+      } catch {
+        return false;
+      }
+    })()
   );
   const [selectedManager, setSelectedManager] = useState<string>(() => {
     try {
@@ -102,6 +127,7 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
   });
   const [selectedBm, setSelectedBm] = useState<string>('ALL');
   const [searchTerm, setSearchTerm] = useState<string>('');
+  const deferredSearchTerm = useDeferredValue(searchTerm);
   const [sortBy, setSortBy] = useState<SortOption>('priority');
 
   // Modal de configuração rápida do projeto
@@ -114,16 +140,31 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
   const lastRefreshNonceRef = useRef<number>(refreshNonce);
   const loadSeqRef = useRef<number>(0);
 
-  // Carrega mapa de gestores/configs do Supabase para filtrar ANTES de sincronizar na Meta API
+  // Carrega mapa de gestores/configs do Supabase (com cache 60s + deduplicação) antes de sincronizar na Meta API
+  const accountsIdsKey = useMemo(
+    () => accounts.map(a => a.id).sort().join(','),
+    [accounts]
+  );
+
   useEffect(() => {
     let active = true;
-    fetchAllClientConfigs().then(cfgs => {
-      if (active) setClientConfigsMap(cfgs);
-    });
+    const isForced = refreshNonce > 0;
+    fetchAllClientConfigs(isForced)
+      .then(cfgs => {
+        if (active) {
+          setClientConfigsMap(prev =>
+            JSON.stringify(prev) === JSON.stringify(cfgs) ? prev : cfgs
+          );
+          setIsConfigsReady(true);
+        }
+      })
+      .catch(() => {
+        if (active) setIsConfigsReady(true);
+      });
     return () => {
       active = false;
     };
-  }, [accounts, refreshNonce]);
+  }, [accountsIdsKey, refreshNonce]);
 
   const managerOptions = useMemo(() => {
     const map = new Map<string, number>();
@@ -148,18 +189,25 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
     return list;
   }, [accounts, clientConfigsMap]);
 
-  // Se o gestor salvo não existir mais na lista atual, volta para ALL (ou primeiro gestor se houver > 35 contas)
+  // Se for primeiro acesso com > 35 contas e sem preferência salva, abre direto no primeiro gestor (Vinicius) para carregamento instantâneo
   useEffect(() => {
     if (managerOptions.length === 0) {
       if (selectedManager !== 'ALL') setSelectedManager('ALL');
       return;
     }
+    if (!hasExplicitManagerPrefRef.current && selectedManager === 'ALL' && accounts.length > 35) {
+      const preferred =
+        managerOptions.find(m => m.name.toLowerCase() === 'vinicius')?.name || managerOptions[0].name;
+      setSelectedManager(preferred);
+      return;
+    }
     if (selectedManager !== 'ALL' && !managerOptions.some(m => m.name === selectedManager)) {
       setSelectedManager('ALL');
     }
-  }, [managerOptions, selectedManager]);
+  }, [managerOptions, selectedManager, accounts.length]);
 
   const handleSelectManager = useCallback((mgr: string) => {
+    hasExplicitManagerPrefRef.current = true;
     setSelectedManager(mgr);
     setSelectedBm('ALL');
     try {
@@ -178,6 +226,16 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
     });
   }, [accounts, clientConfigsMap, selectedManager, managerOptions.length]);
 
+  const snapshotKey = useMemo(
+    () =>
+      buildControlTowerSnapshotKey(
+        accountsToSync.map(a => a.id),
+        dateRange.startDate,
+        dateRange.endDate
+      ),
+    [accountsToSync, dateRange.startDate, dateRange.endDate]
+  );
+
   const loadControlTower = useCallback(
     async (force = false) => {
       if (!accountsToSync || accountsToSync.length === 0) {
@@ -185,7 +243,19 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
         return;
       }
 
+      // Em primeiro acesso com 35+ contas, aguarda ~200ms pelo mapa de gestores do Supabase para não disparar 67 contas antes de filtrar o gestor
+      if (accounts.length > 35 && !isConfigsReady) {
+        return;
+      }
+
       const seq = ++loadSeqRef.current;
+
+      // Hidratação instantânea (0ms) via snapshot em sessionStorage ao trocar aba, gestor ou período já visitado
+      const cachedSnapshot = !force ? getControlTowerSnapshot(snapshotKey) : null;
+      if (cachedSnapshot && cachedSnapshot.length > 0) {
+        setItems(cachedSnapshot);
+      }
+
       setIsSyncing(true);
       setProgress({ done: 0, total: accountsToSync.length });
       onSyncStateChange?.(true, { done: 0, total: accountsToSync.length });
@@ -196,14 +266,23 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
           forceRefresh: force,
           extraBms,
           accountTokenMap,
+          clientConfigsMap: isConfigsReady ? clientConfigsMap : undefined,
           onProgress: (done, total) => {
             if (seq !== loadSeqRef.current) return;
             setProgress({ done, total });
             onSyncStateChange?.(true, { done, total });
+          },
+          onPartialUpdate: partial => {
+            if (seq !== loadSeqRef.current) return;
+            // Se não havia snapshot pré-hidratado, renderiza progressivamente em < 1s conforme as contas chegam
+            if (!cachedSnapshot || force) {
+              setItems(partial);
+            }
           }
         });
         if (seq !== loadSeqRef.current) return;
         setItems(data);
+        saveControlTowerSnapshot(snapshotKey, data);
         onSyncComplete?.();
       } catch (err) {
         if (seq === loadSeqRef.current) {
@@ -217,7 +296,19 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
         }
       }
     },
-    [accountsToSync, metaConfig, dateRange, extraBms, accountTokenMap, onSyncStateChange, onSyncComplete]
+    [
+      accountsToSync,
+      accounts.length,
+      isConfigsReady,
+      snapshotKey,
+      metaConfig,
+      dateRange,
+      extraBms,
+      accountTokenMap,
+      clientConfigsMap,
+      onSyncStateChange,
+      onSyncComplete
+    ]
   );
 
   useEffect(() => {
@@ -313,8 +404,8 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
         if (bmLabel !== selectedBm) return false;
       }
 
-      if (searchTerm.trim()) {
-        const term = searchTerm.toLowerCase().trim();
+      if (deferredSearchTerm.trim()) {
+        const term = deferredSearchTerm.toLowerCase().trim();
         const matchesName = item.name.toLowerCase().includes(term);
         const matchesId = item.id.includes(term) || item.raw_id.toLowerCase().includes(term);
         const matchesBm = (item.business_name || '').toLowerCase().includes(term);
@@ -324,7 +415,7 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
 
       return true;
     });
-  }, [items, quickFilter, selectedBm, searchTerm, isCplHigh, isPrepayLow, isZeroSpendToday]);
+  }, [items, quickFilter, selectedBm, deferredSearchTerm, isCplHigh, isPrepayLow, isZeroSpendToday]);
 
   const sortedItems = useMemo(() => {
     if (sortBy === 'priority') return sortByHealthPriority(filteredItems);
@@ -428,9 +519,11 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
         };
       });
 
-      return sortByHealthPriority(next);
+      const sorted = sortByHealthPriority(next);
+      saveControlTowerSnapshot(snapshotKey, sorted);
+      return sorted;
     });
-  }, []);
+  }, [snapshotKey]);
 
   const handleCopyRechargeMessage = (item: MetaAccountCarteiraItem) => {
     const diasTxt =
@@ -1241,47 +1334,25 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
 
                   {/* RODAPÉ DO CARD — AÇÕES RÁPIDAS */}
                   <div className="pt-2 mt-auto border-t border-zinc-100 flex items-center gap-2">
-                    {item.claude_project_url ? (
-                      <a
-                        href={item.claude_project_url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-zinc-900 hover:bg-zinc-800 text-white transition-all shadow-sm"
-                        title="Abrir Projeto/Chat deste cliente no Claude"
-                      >
-                        <Sparkles className="w-3.5 h-3.5 text-brand-neon" />
-                        <span>Abrir no Claude</span>
-                      </a>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => openConfigModal(item, 'claude_url')}
-                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-white hover:bg-zinc-50 text-zinc-600 hover:text-zinc-950 border border-dashed border-zinc-300 hover:border-zinc-500 transition-all cursor-pointer"
-                        title="Cadastrar link do Projeto no Claude para abrir em 1 clique"
-                      >
-                        <Link2 className="w-3.5 h-3.5" />
-                        <span>Vincular Claude</span>
-                      </button>
-                    )}
+                    <a
+                      href={`https://adsmanager.facebook.com/adsmanager/manage/campaigns?act=${item.id}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-zinc-50 hover:bg-zinc-100 text-zinc-700 hover:text-zinc-950 border border-zinc-200 transition-all"
+                      title="Abrir no Gerenciador de Anúncios da Meta"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Abrir no Gerenciador</span>
+                    </a>
 
                     <button
                       type="button"
                       onClick={() => openConfigModal(item, 'general')}
                       className="p-2 rounded-xl bg-zinc-50 hover:bg-zinc-100 border border-zinc-200 text-zinc-600 hover:text-zinc-950 transition-colors cursor-pointer"
-                      title="Configurar projeto (Claude, metas, pagamento, alerta de saldo)"
+                      title="Configurar projeto (gestor, metas, pagamento e alerta de saldo)"
                     >
                       <Settings2 className="w-3.5 h-3.5" />
                     </button>
-
-                    <a
-                      href={`https://adsmanager.facebook.com/adsmanager/manage/campaigns?act=${item.id}`}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="p-2 rounded-xl bg-zinc-50 hover:bg-zinc-100 border border-zinc-200 text-zinc-600 hover:text-zinc-950 transition-colors"
-                      title="Abrir no Gerenciador de Anúncios da Meta"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
                   </div>
                 </div>
               </div>
@@ -1299,7 +1370,7 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
           </span>
           <span className="flex items-center gap-1.5">
             <span className="w-2 h-2 rounded-full bg-amber-400" />
-            <span>Atenção (saldo baixo ou CPL/CPS acima da meta)</span>
+            <span>Atenção (saldo baixo ou CPL acima da meta)</span>
           </span>
           <span className="flex items-center gap-1.5">
             <span className="w-2 h-2 rounded-full bg-emerald-500" />
@@ -1315,14 +1386,18 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
         </div>
       </div>
 
-      {/* Modal Rápido de Configuração do Projeto */}
-      <ClientConfigModal
-        isOpen={Boolean(configModalAccount)}
-        account={configModalAccount}
-        focusField={configModalFocus}
-        onClose={() => setConfigModalAccount(null)}
-        onSaved={handleConfigSaved}
-      />
+      {/* Modal Rápido de Configuração do Projeto (lazy-loaded sob demanda) */}
+      {configModalAccount && (
+        <Suspense fallback={null}>
+          <ClientConfigModal
+            isOpen={Boolean(configModalAccount)}
+            account={configModalAccount}
+            focusField={configModalFocus}
+            onClose={() => setConfigModalAccount(null)}
+            onSaved={handleConfigSaved}
+          />
+        </Suspense>
+      )}
     </div>
   );
 });

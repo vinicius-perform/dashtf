@@ -1,8 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
-  ExternalLink,
-  Sparkles,
   CreditCard,
   Wallet,
   Cpu,
@@ -21,7 +19,6 @@ import {
 import {
   DEFAULT_ALERT_DAYS_THRESHOLD,
   getClientConfigSync,
-  normalizeClaudeProjectUrl,
   upsertClientConfig
 } from '../services/clientConfigService';
 import { KNOWN_TRAFFIC_MANAGERS } from '../services/goalsSyncService';
@@ -44,7 +41,6 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
   const [displayName, setDisplayName] = useState('');
   const [bmName, setBmName] = useState('');
   const [managerName, setManagerName] = useState('');
-  const [claudeUrl, setClaudeUrl] = useState('');
   const [paymentMode, setPaymentMode] = useState<PaymentModeOverride>('auto');
   const [alertDays, setAlertDays] = useState(String(DEFAULT_ALERT_DAYS_THRESHOLD));
   const [metaCpl, setMetaCpl] = useState('');
@@ -52,7 +48,6 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const claudeInputRef = useRef<HTMLInputElement>(null);
   const cplInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -61,7 +56,6 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
     setDisplayName(saved.display_name || account.name || '');
     setBmName(saved.bm_name || account.business_name || '');
     setManagerName(saved.manager_name || account.manager_name || '');
-    setClaudeUrl(saved.claude_project_url || account.claude_project_url || '');
     setPaymentMode(saved.payment_mode || account.payment_mode || 'auto');
     setAlertDays(
       String(saved.alert_days_threshold ?? account.alert_days_threshold ?? DEFAULT_ALERT_DAYS_THRESHOLD)
@@ -81,9 +75,7 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
     setErrorMsg(null);
 
     const timer = setTimeout(() => {
-      if (focusField === 'claude_url') {
-        claudeInputRef.current?.focus();
-      } else if (focusField === 'meta_cpl') {
+      if (focusField === 'meta_cpl') {
         cplInputRef.current?.focus();
       }
     }, 60);
@@ -113,13 +105,6 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
     e.preventDefault();
     setErrorMsg(null);
 
-    const trimmedUrl = claudeUrl.trim();
-    const normalizedUrl = trimmedUrl ? normalizeClaudeProjectUrl(trimmedUrl) : null;
-    if (trimmedUrl && !normalizedUrl) {
-      setErrorMsg('URL do projeto no Claude inválida. Ex.: https://claude.ai/project/...');
-      return;
-    }
-
     const parsedDays = parseFloat(alertDays.replace(',', '.'));
     const safeDays = !isNaN(parsedDays) && parsedDays >= 1 ? Math.min(30, parsedDays) : DEFAULT_ALERT_DAYS_THRESHOLD;
 
@@ -133,8 +118,7 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
         payment_mode: paymentMode,
         alert_days_threshold: safeDays,
         meta_cpl: parseOptionalMoney(metaCpl),
-        meta_cps: parseOptionalMoney(metaCps),
-        claude_project_url: normalizedUrl
+        meta_cps: parseOptionalMoney(metaCps)
       });
       onSaved(updated);
       onClose();
@@ -151,8 +135,6 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
       : account.detected_payment_method === 'POSTPAY'
       ? account.payment_label || 'Pós-pago (Cartão)'
       : 'Não detectado';
-
-  const previewClaudeUrl = normalizeClaudeProjectUrl(claudeUrl);
 
   return (
     <div
@@ -252,38 +234,6 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
               placeholder="Ex: Vinicius, Jhonattan, Maisa ou Wilhian"
               className="w-full bg-white border border-zinc-300 focus:border-zinc-900 rounded-xl px-3 py-2 text-xs text-zinc-900 placeholder-zinc-400 outline-none transition-colors"
             />
-          </div>
-
-          {/* URL do Projeto no Claude */}
-          <div>
-            <div className="flex items-center justify-between mb-1">
-              <label className="text-[11px] font-bold text-zinc-700 flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5 text-zinc-900" />
-                <span>Link do Projeto / Chat no Claude</span>
-              </label>
-              {previewClaudeUrl && (
-                <a
-                  href={previewClaudeUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="text-[11px] text-zinc-900 hover:underline flex items-center gap-1 font-bold"
-                >
-                  <span>Testar link</span>
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-              )}
-            </div>
-            <input
-              ref={claudeInputRef}
-              type="text"
-              value={claudeUrl}
-              onChange={e => setClaudeUrl(e.target.value)}
-              placeholder="https://claude.ai/project/..."
-              className="w-full bg-white border border-zinc-300 focus:border-zinc-900 rounded-xl px-3 py-2 text-xs text-zinc-900 placeholder-zinc-400 font-mono outline-none transition-colors"
-            />
-            <p className="text-[10px] text-zinc-500 mt-1">
-              Abre em 1 clique direto no card da Torre de Controle quando houver alerta nesta conta.
-            </p>
           </div>
 
           {/* Forma de Pagamento */}

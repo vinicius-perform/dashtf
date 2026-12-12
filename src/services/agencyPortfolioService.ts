@@ -37,6 +37,22 @@ function getLocalPortfolio(): AgencyPortfolioItem[] {
 }
 
 /**
+ * Leitura síncrona imediata apenas se já houver carteira real gravada em cache local (hidratação 0ms).
+ */
+export function getLocalAgencyPortfolioSync(): AgencyPortfolioItem[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      const active = parsed.filter((item: AgencyPortfolioItem) => item.is_active);
+      return active.length > 0 ? active : parsed;
+    }
+  } catch {}
+  return [];
+}
+
+/**
  * Salva a carteira no cache local do navegador
  */
 function saveLocalPortfolio(items: AgencyPortfolioItem[]): void {

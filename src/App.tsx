@@ -1,10 +1,10 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, Suspense } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
 import { ControlTowerView } from './components/ControlTowerView';
-import { IntegrationsView } from './components/IntegrationsView';
 import {
   fetchAgencyPortfolio,
+  getLocalAgencyPortfolioSync,
   AgencyPortfolioItem
 } from './services/agencyPortfolioService';
 import {
@@ -16,6 +16,7 @@ import {
 import { fetchBmConnections } from './services/bmRegistryService';
 import {
   fetchUserMetaIntegration,
+  getLocalUserMetaIntegrationSync,
   saveUserMetaIntegration
 } from './services/userIntegrationService';
 import {
@@ -23,7 +24,6 @@ import {
   exchangeMetaOAuthCode
 } from './services/metaOAuthService';
 import { MetaConfig, MetaAdAccount, BmConnection, MetaSyncDiagnostics } from './types/meta';
-import { LoginView } from './components/LoginView';
 import { supabase } from './lib/supabase';
 import { Loader2 } from 'lucide-react';
 import { DateRange } from './components/DateRangePicker';
@@ -35,6 +35,57 @@ import {
 } from './utils/timezone';
 import { clearCarteiraCache } from './services/carteiraEngine';
 import { getLocalAuthUser, clearLocalAuthUser } from './services/systemUsers';
+
+// Code-splitting: carrega telas secundárias sob demanda para abertura mais rápida da Torre de Controle
+const IntegrationsView = React.lazy(() =>
+  import('./components/IntegrationsView').then(m => ({ default: m.IntegrationsView }))
+);
+const LoginView = React.lazy(() =>
+  import('./components/LoginView').then(m => ({ default: m.LoginView }))
+);
+
+const ALL_META_ACCOUNTS_CACHE_KEY = 'dashtf_all_meta_accounts_cache_v1';
+const ALL_META_ACCOUNTS_TTL_MS = 15 * 60 * 1000; // 15 minutos
+
+interface CachedMultiBmPayload {
+  signature: string;
+  savedAt: number;
+  accounts: MetaAdAccount[];
+  accountTokenMap: Record<string, string>;
+  diagnostics: MetaSyncDiagnostics | null;
+}
+
+function buildMultiBmCacheSignature(token: string, extraBms: BmConnection[]): string {
+  const tokenTail = token ? `${token.slice(0, 8)}_${token.slice(-6)}_${token.length}` : 'none';
+  const bmSig = extraBms.map(b => `${b.id}:${b.bm_id}`).sort().join(',');
+  return `${tokenTail}::${bmSig}`;
+}
+
+function readCachedMultiBm(signature: string): CachedMultiBmPayload | null {
+  try {
+    const raw = sessionStorage.getItem(ALL_META_ACCOUNTS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedMultiBmPayload;
+    if (!parsed || parsed.signature !== signature) return null;
+    if (Date.now() - parsed.savedAt >= ALL_META_ACCOUNTS_TTL_MS) return null;
+    if (!Array.isArray(parsed.accounts) || parsed.accounts.length === 0) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedMultiBm(payload: CachedMultiBmPayload): void {
+  try {
+    sessionStorage.setItem(ALL_META_ACCOUNTS_CACHE_KEY, JSON.stringify(payload));
+  } catch {}
+}
+
+function clearCachedMultiBm(): void {
+  try {
+    sessionStorage.removeItem(ALL_META_ACCOUNTS_CACHE_KEY);
+  } catch {}
+}
 
 export function App() {
   // Auth Session State & Loading Guard
@@ -58,34 +109,49 @@ export function App() {
   const oauthProcessedCodeRef = useRef<string | null>(null);
   const syncSeqRef = useRef<number>(0);
   const syncMultiBmRef = useRef<
-    (customBms?: BmConnection[], tokenOverride?: string) => Promise<any>
+    (customBms?: BmConnection[], tokenOverride?: string, force?: boolean) => Promise<any>
   >(async () => null);
   const [selectedAccountId, setSelectedAccountId] = useState<string>(
     metaConfig.selectedAccountId || '1115861513053539'
   );
 
-  // Carteira de clientes gerenciados (salva no Supabase agency_portfolio)
-  const [portfolioItems, setPortfolioItems] = useState<AgencyPortfolioItem[]>([]);
+  // Carteira de clientes gerenciados (hidratação síncrona 0ms via cache local + atualização do Supabase)
+  const initialLocalPortfolio = useMemo(() => getLocalAgencyPortfolioSync(), []);
+  const [portfolioItems, setPortfolioItems] = useState<AgencyPortfolioItem[]>(initialLocalPortfolio);
+  const [isPortfolioLoaded, setIsPortfolioLoaded] = useState<boolean>(
+    initialLocalPortfolio.length > 0
+  );
 
   const loadPortfolio = useCallback(async (updatedItems?: AgencyPortfolioItem[]) => {
     if (Array.isArray(updatedItems)) {
       setPortfolioItems(updatedItems);
+      setIsPortfolioLoaded(true);
       return;
     }
     try {
       const items = await fetchAgencyPortfolio();
       if (items && items.length > 0) {
-        setPortfolioItems(items);
+        setPortfolioItems(prev => {
+          const prevSig = prev.map(i => `${i.account_id}:${i.account_name}`).join('|');
+          const nextSig = items.map(i => `${i.account_id}:${i.account_name}`).join('|');
+          return prevSig === nextSig ? prev : items;
+        });
       }
     } catch (e) {
       console.warn('Falha ao carregar carteira de clientes:', e);
+    } finally {
+      setIsPortfolioLoaded(true);
     }
   }, []);
 
   const loadExtraBms = useCallback(async () => {
     try {
       const bms = await fetchBmConnections();
-      setExtraBms(bms);
+      setExtraBms(prev => {
+        const prevSig = prev.map(b => `${b.id}:${b.bm_id}:${b.access_token}`).join('|');
+        const nextSig = bms.map(b => `${b.id}:${b.bm_id}:${b.access_token}`).join('|');
+        return prevSig === nextSig ? prev : bms;
+      });
       return bms;
     } catch (e) {
       console.warn('Falha ao carregar BMs adicionais:', e);
@@ -98,23 +164,54 @@ export function App() {
     loadExtraBms();
   }, [loadPortfolio, loadExtraBms]);
 
-  // Carrega contas de anúncios em tempo real de todas as BMs (token principal / Facebook OAuth + BMs extras)
+  // Carrega contas de anúncios de todas as BMs com cache de 15 min (evita 90+ chamadas redundantes ao abrir Torre de Controle)
   const syncMultiBmAccounts = useCallback(
-    async (customBms?: BmConnection[], tokenOverride?: string) => {
+    async (customBms?: BmConnection[], tokenOverride?: string, force = false) => {
       const token = (tokenOverride ?? metaConfig.accessToken)?.trim() || ADMIN_META_TOKEN;
       if (!token) return null;
 
-      const seq = ++syncSeqRef.current;
       const bmsToUse = customBms ?? extraBms;
+      const cacheSig = buildMultiBmCacheSignature(token, bmsToUse);
+
+      if (!force) {
+        const cached = readCachedMultiBm(cacheSig);
+        if (cached) {
+          setAccounts(cached.accounts);
+          setAccountTokenMap(cached.accountTokenMap);
+          setSyncDiagnostics(cached.diagnostics);
+          return {
+            accounts: cached.accounts,
+            accountTokenMap: cached.accountTokenMap,
+            diagnostics: cached.diagnostics,
+            businesses: []
+          };
+        }
+      }
+
+      const seq = ++syncSeqRef.current;
       setIsAccountsSyncing(true);
       try {
         const result = await fetchAllMultiBmAccounts(token, bmsToUse);
         if (seq !== syncSeqRef.current) {
           return null;
         }
-        setAccounts(result.accounts || []);
-        setAccountTokenMap(result.accountTokenMap || {});
-        setSyncDiagnostics(result.diagnostics || null);
+        const syncedAccounts = result.accounts || [];
+        const syncedTokenMap = result.accountTokenMap || {};
+        const syncedDiag = result.diagnostics || null;
+        setAccounts(syncedAccounts);
+        setAccountTokenMap(syncedTokenMap);
+        setSyncDiagnostics(syncedDiag);
+
+        if (syncedAccounts.length > 0) {
+          writeCachedMultiBm({
+            signature: cacheSig,
+            savedAt: Date.now(),
+            accounts: syncedAccounts,
+            accountTokenMap: syncedTokenMap,
+            diagnostics: syncedDiag
+          });
+        }
+
         if (result.diagnostics?.grantedPermissions?.length) {
           setMetaConfig(prev => {
             const prevKey = (prev.grantedPermissions || []).join(',');
@@ -140,13 +237,28 @@ export function App() {
     syncMultiBmRef.current = syncMultiBmAccounts;
   }, [syncMultiBmAccounts]);
 
+  // Varredura completa das 40+ BMs / 291 contas só roda na aba BMs & Clientes ou se a carteira estiver vazia
   useEffect(() => {
     if (isAuthChecking || !session?.user?.id || !isIntegrationLoaded) return;
     if (oauthInProgressRef.current || new URLSearchParams(window.location.search).has('code')) {
       return;
     }
+    const needsFullCatalog =
+      activeTab === 'integracoes' || (isPortfolioLoaded && portfolioItems.length === 0);
+    if (!needsFullCatalog) return;
+    if (accounts.length > 0) return;
+
     syncMultiBmAccounts();
-  }, [syncMultiBmAccounts, isAuthChecking, session?.user?.id, isIntegrationLoaded]);
+  }, [
+    syncMultiBmAccounts,
+    isAuthChecking,
+    session?.user?.id,
+    isIntegrationLoaded,
+    activeTab,
+    isPortfolioLoaded,
+    portfolioItems.length,
+    accounts.length
+  ]);
 
   // Contas da carteira gerenciada ativa (enriquecidas com metadados de BM e pagamento da Meta)
   const managedAccounts = useMemo(() => {
@@ -274,7 +386,7 @@ export function App() {
     return () => subscription.unsubscribe();
   }, []);
 
-  // 1.b Load User Meta Integration (token + expiração 60d + perfil Facebook) from Supabase on Session
+  // 1.b Load User Meta Integration (hidratação 0ms via cache local + sincronização em background no Supabase)
   useEffect(() => {
     if (!session?.user?.id) {
       setIsIntegrationLoaded(false);
@@ -285,31 +397,43 @@ export function App() {
       return;
     }
 
+    const applyIntegrationRecord = (record: any) => {
+      if (!record?.meta_access_token) return;
+      setMetaConfig(prev => {
+        if (
+          prev.accessToken === record.meta_access_token &&
+          prev.tokenExpiresAt === (record.token_expires_at ?? null) &&
+          prev.fbUserName === (record.fb_user_name ?? null) &&
+          prev.tokenSource === (record.token_source || 'manual_token') &&
+          prev.isConnected
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          accessToken: record.meta_access_token,
+          isConnected: true,
+          tokenSource: record.token_source || 'manual_token',
+          tokenExpiresAt: record.token_expires_at ?? null,
+          fbUserId: record.fb_user_id ?? null,
+          fbUserName: record.fb_user_name ?? null,
+          fbAvatarUrl: record.fb_avatar_url ?? null
+        };
+      });
+    };
+
+    // Hidratação instantânea (0ms) com o token local enquanto o Supabase revalida em segundo plano
+    const localCached = getLocalUserMetaIntegrationSync(session.user.id);
+    if (localCached?.meta_access_token) {
+      applyIntegrationRecord(localCached);
+      setIsIntegrationLoaded(true);
+    }
+
     let isMounted = true;
     fetchUserMetaIntegration(session.user.id, session.user.email)
       .then(record => {
         if (!isMounted || oauthInProgressRef.current || !record?.meta_access_token) return;
-        setMetaConfig(prev => {
-          if (
-            prev.accessToken === record.meta_access_token &&
-            prev.tokenExpiresAt === record.token_expires_at &&
-            prev.fbUserName === record.fb_user_name &&
-            prev.tokenSource === (record.token_source || 'manual_token') &&
-            prev.isConnected
-          ) {
-            return prev;
-          }
-          return {
-            ...prev,
-            accessToken: record.meta_access_token,
-            isConnected: true,
-            tokenSource: record.token_source || 'manual_token',
-            tokenExpiresAt: record.token_expires_at ?? null,
-            fbUserId: record.fb_user_id ?? null,
-            fbUserName: record.fb_user_name ?? null,
-            fbAvatarUrl: record.fb_avatar_url ?? null
-          };
-        });
+        applyIntegrationRecord(record);
       })
       .catch(err => {
         console.error('Falha ao sincronizar integração Meta:', err);
@@ -380,12 +504,13 @@ export function App() {
         setIsIntegrationLoaded(true);
 
         clearCarteiraCache();
+        clearCachedMultiBm();
         setOauthNotice({
           type: 'loading',
           text: `Facebook conectado (${exchanged.fb_user?.name || 'Perfil'})! Carregando todas as suas BMs e contas...`
         });
 
-        const syncRes = await syncMultiBmRef.current(undefined, exchanged.access_token);
+        const syncRes = await syncMultiBmRef.current(undefined, exchanged.access_token, true);
         const totalAccs = syncRes?.accounts?.length ?? 0;
         const totalBms = syncRes?.businesses?.length ?? 0;
         const daysValid = Math.max(1, Math.round((exchanged.expires_in || 5184000) / 86400));
@@ -453,11 +578,12 @@ export function App() {
 
   const handleGlobalForceRefresh = useCallback(() => {
     clearCarteiraCache();
-    if (activeTab === 'integracoes' || accounts.length === 0) {
-      syncMultiBmAccounts();
+    if (activeTab === 'integracoes' || portfolioItems.length === 0) {
+      clearCachedMultiBm();
+      syncMultiBmAccounts(undefined, undefined, true);
     }
     setCarteiraRefreshNonce(n => n + 1);
-  }, [activeTab, accounts.length, syncMultiBmAccounts]);
+  }, [activeTab, portfolioItems.length, syncMultiBmAccounts]);
 
   const handleCarteiraSyncStateChange = useCallback(
     (loading: boolean, progress?: { done: number; total: number } | null) => {
@@ -493,13 +619,25 @@ export function App() {
       tokenMap: Record<string, string>,
       diagnostics?: MetaSyncDiagnostics | null
     ) => {
-      setAccounts(syncedAccounts || []);
-      setAccountTokenMap(tokenMap || {});
+      const list = syncedAccounts || [];
+      const map = tokenMap || {};
+      setAccounts(list);
+      setAccountTokenMap(map);
       if (diagnostics !== undefined) {
         setSyncDiagnostics(diagnostics);
       }
+      if (list.length > 0) {
+        const token = metaConfig.accessToken?.trim() || ADMIN_META_TOKEN;
+        writeCachedMultiBm({
+          signature: buildMultiBmCacheSignature(token, extraBms),
+          savedAt: Date.now(),
+          accounts: list,
+          accountTokenMap: map,
+          diagnostics: diagnostics ?? null
+        });
+      }
     },
-    []
+    [metaConfig.accessToken, extraBms]
   );
 
   // 2. Initial Auth Session Checking Splash Guard
@@ -516,24 +654,32 @@ export function App() {
     );
   }
 
-  // 3. Unauthenticated State Guard -> Render Login Screen
+  // 3. Unauthenticated State Guard -> Render Login Screen (lazy-loaded)
   if (!session) {
     return (
-      <LoginView
-        onLoginSuccess={() => {
-          const currentLocal = getLocalAuthUser();
-          if (currentLocal) {
-            setSession({
-              user: currentLocal,
-              access_token: 'system_authenticated'
-            });
-          } else {
-            supabase.auth.getSession().then(({ data: { session: newSession } }) => {
-              setSession(newSession);
-            });
-          }
-        }}
-      />
+      <Suspense
+        fallback={
+          <div className="min-h-screen bg-brand-bg flex items-center justify-center text-white select-none">
+            <Loader2 className="w-8 h-8 text-brand-neon animate-spin" />
+          </div>
+        }
+      >
+        <LoginView
+          onLoginSuccess={() => {
+            const currentLocal = getLocalAuthUser();
+            if (currentLocal) {
+              setSession({
+                user: currentLocal,
+                access_token: 'system_authenticated'
+              });
+            } else {
+              supabase.auth.getSession().then(({ data: { session: newSession } }) => {
+                setSession(newSession);
+              });
+            }
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -584,21 +730,30 @@ export function App() {
           )}
 
           {activeTab === 'integracoes' && (
-            <IntegrationsView
-              session={session}
-              metaConfig={metaConfig}
-              setMetaConfig={setMetaConfig}
-              accounts={accounts}
-              setAccounts={setAccounts}
-              extraBms={extraBms}
-              syncDiagnostics={syncDiagnostics}
-              isAccountsSyncing={isAccountsSyncing}
-              onMultiBmSynced={handleMultiBmSynced}
-              onRefreshData={handleGlobalForceRefresh}
-              onPortfolioUpdated={loadPortfolio}
-              oauthNotice={oauthNotice}
-              onClearOAuthNotice={() => setOauthNotice(null)}
-            />
+            <Suspense
+              fallback={
+                <div className="py-24 flex flex-col items-center justify-center gap-3 text-zinc-500">
+                  <Loader2 className="w-7 h-7 text-zinc-900 animate-spin" />
+                  <span className="text-xs font-semibold">Carregando BMs & Clientes...</span>
+                </div>
+              }
+            >
+              <IntegrationsView
+                session={session}
+                metaConfig={metaConfig}
+                setMetaConfig={setMetaConfig}
+                accounts={accounts}
+                setAccounts={setAccounts}
+                extraBms={extraBms}
+                syncDiagnostics={syncDiagnostics}
+                isAccountsSyncing={isAccountsSyncing}
+                onMultiBmSynced={handleMultiBmSynced}
+                onRefreshData={handleGlobalForceRefresh}
+                onPortfolioUpdated={loadPortfolio}
+                oauthNotice={oauthNotice}
+                onClearOAuthNotice={() => setOauthNotice(null)}
+              />
+            </Suspense>
           )}
         </main>
       </div>

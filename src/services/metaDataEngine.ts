@@ -610,7 +610,7 @@ async function runBmPool<T>(
       if (idx >= items.length) break;
       await worker(items[idx]);
       if (cursor < items.length) {
-        await new Promise(resolve => setTimeout(resolve, 80));
+        await new Promise(resolve => setTimeout(resolve, 30));
       }
     }
   };
@@ -750,13 +750,13 @@ async function fetchAdAccountsAndBusinesses(
       warnings.push(`Falha ao listar Business Managers (/me/businesses): ${formatMetaApiError(businessesRes.reason)}`);
     }
 
-    // 2. Varre owned_ad_accounts e client_ad_accounts de todas as BMs em lotes paralelos (concorrência = 4)
+    // 2. Varre owned_ad_accounts e client_ad_accounts de todas as BMs em lotes paralelos (concorrência = 6)
     if (discoveredBusinesses.length > 0) {
       let doneBms = 0;
       const bmSeenIds = new Set<string>();
       onProgress?.(0, discoveredBusinesses.length);
 
-      await runBmPool(discoveredBusinesses, 4, async biz => {
+      await runBmPool(discoveredBusinesses, 6, async biz => {
         const [ownedRes, clientRes] = await Promise.allSettled([
           fetchAccountListWithFallback(
             `${GRAPH_API_BASE}/${biz.id}/owned_ad_accounts`,

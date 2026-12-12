@@ -19,6 +19,7 @@ import {
 } from './metaDataEngine';
 import {
   fetchAllClientConfigs,
+  invalidateClientConfigsFreshness,
   DEFAULT_ALERT_DAYS_THRESHOLD,
   DEFAULT_META_CPS
 } from './clientConfigService';
@@ -35,21 +36,24 @@ import {
 import { getDateInAccountTimezone } from '../utils/timezone';
 
 // ============================================================================
-// CONSTANTES DE ESCALA, BATCHING E CACHE (20–30+ CONTAS SEM ESTOURAR RATE LIMIT)
+// CONSTANTES DE ESCALA, BATCHING E CACHE (20–90+ CONTAS COM ALTA VELOCIDADE)
 // ============================================================================
-const BATCH_CONCURRENCY = 4; // Máximo de 4 contas consultadas simultaneamente
-const WORKER_PACE_MS = 120; // Espaçamento suave entre contas no mesmo worker
-const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutos de TTL
+const BATCH_CONCURRENCY = 6; // Máximo de 6 contas consultadas simultaneamente
+const WORKER_PACE_MS = 30; // Espaçamento suave apenas após chamadas reais à rede (0ms em cache hit)
+const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutos de TTL (botão Atualizar limpa imediatamente)
 
 const SPEND_CACHE_KEY = 'dashtf_carteira_spend_cache';
 const PERIOD_SESSION_KEY = 'dashtf_carteira_period_cache_v5';
 const BASELINE_SESSION_KEY = 'dashtf_carteira_baseline_cache_v5';
+const SNAPSHOT_SESSION_PREFIX = 'dashtf_ct_snapshot_v2_';
 
 export interface FetchCarteiraOptions {
   forceRefresh?: boolean;
   extraBms?: BmConnection[];
   accountTokenMap?: Record<string, string>;
+  clientConfigsMap?: Record<string, ClientHealthConfig>;
   onProgress?: (done: number, total: number, currentAccountName?: string) => void;
+  onPartialUpdate?: (items: MetaAccountCarteiraItem[]) => void;
 }
 
 interface CampaignInsightRow {
@@ -146,9 +150,77 @@ function persistSessionCaches(): void {
 export function clearCarteiraCache(): void {
   periodInsightCache.clear();
   baselineCache.clear();
+  invalidateClientConfigsFreshness();
   try {
     sessionStorage.removeItem(PERIOD_SESSION_KEY);
     sessionStorage.removeItem(BASELINE_SESSION_KEY);
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const k = sessionStorage.key(i);
+      if (k && k.startsWith(SNAPSHOT_SESSION_PREFIX)) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach(k => sessionStorage.removeItem(k));
+  } catch {}
+}
+
+/**
+ * Snapshot instantâneo (0ms) da Torre de Controle por seleção de contas + período.
+ */
+export function buildControlTowerSnapshotKey(
+  accountIds: string[],
+  startDate: string,
+  endDate: string
+): string {
+  const sortedIds = [...accountIds].map(normalizeAccountId).sort();
+  // Hash leve djb2 para manter chave curta no sessionStorage mesmo com 90+ contas
+  let hash = 5381;
+  const joined = sortedIds.join(',');
+  for (let i = 0; i < joined.length; i++) {
+    hash = ((hash << 5) + hash) ^ joined.charCodeAt(i);
+  }
+  return `${SNAPSHOT_SESSION_PREFIX}${sortedIds.length}_${(hash >>> 0).toString(36)}_${startDate}_${endDate}`;
+}
+
+export function getControlTowerSnapshot(key: string): MetaAccountCarteiraItem[] | null {
+  try {
+    const raw = sessionStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { savedAt: number; items: MetaAccountCarteiraItem[] };
+    if (!parsed || !Array.isArray(parsed.items)) return null;
+    if (Date.now() - parsed.savedAt >= CACHE_TTL_MS) {
+      sessionStorage.removeItem(key);
+      return null;
+    }
+    return parsed.items;
+  } catch {
+    return null;
+  }
+}
+
+export function saveControlTowerSnapshot(key: string, items: MetaAccountCarteiraItem[]): void {
+  try {
+    // Limita a no máximo 8 snapshots em sessionStorage para evitar estourar quota
+    const snapshotKeys: Array<{ key: string; savedAt: number }> = [];
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const k = sessionStorage.key(i);
+      if (k && k.startsWith(SNAPSHOT_SESSION_PREFIX) && k !== key) {
+        try {
+          const parsed = JSON.parse(sessionStorage.getItem(k) || '{}');
+          snapshotKeys.push({ key: k, savedAt: Number(parsed?.savedAt) || 0 });
+        } catch {
+          snapshotKeys.push({ key: k, savedAt: 0 });
+        }
+      }
+    }
+    if (snapshotKeys.length >= 8) {
+      snapshotKeys.sort((a, b) => a.savedAt - b.savedAt);
+      snapshotKeys.slice(0, snapshotKeys.length - 7).forEach(entry => {
+        sessionStorage.removeItem(entry.key);
+      });
+    }
+    sessionStorage.setItem(key, JSON.stringify({ savedAt: Date.now(), items }));
   } catch {}
 }
 
@@ -200,6 +272,7 @@ async function metaGetWithRetry(
 
 /**
  * Executa tarefas em pool de concorrência controlada para evitar rajadas na Meta API.
+ * Cache hits executam instantaneamente sem espera artificial.
  */
 async function runWithConcurrency<T, R>(
   items: T[],
@@ -214,9 +287,6 @@ async function runWithConcurrency<T, R>(
       const idx = nextIndex++;
       if (idx >= items.length) break;
       results[idx] = await worker(items[idx], idx);
-      if (WORKER_PACE_MS > 0 && nextIndex < items.length) {
-        await sleep(WORKER_PACE_MS);
-      }
     }
   };
 
@@ -1062,8 +1132,11 @@ export async function fetchCarteiraAccounts(
   const mainToken = config?.accessToken?.trim() || ADMIN_META_TOKEN;
   const extraBms = options?.extraBms ?? getBmConnectionsSync();
 
-  // 1. Carrega configs unificadas dos clientes (Supabase + cache local) e contas pré-pagas do Financeiro
-  const [clientConfigsMap] = await Promise.all([fetchAllClientConfigs()]);
+  // 1. Reaproveita configs já carregadas pela tela ou busca com deduplicação/cache 60s
+  const clientConfigsMap =
+    !options?.forceRefresh && options?.clientConfigsMap && Object.keys(options.clientConfigsMap).length > 0
+      ? options.clientConfigsMap
+      : await fetchAllClientConfigs(Boolean(options?.forceRefresh));
   const financeiroAccounts = getFinanceiroAccounts();
   let hasFinanceiroUpdates = false;
 
@@ -1071,8 +1144,11 @@ export async function fetchCarteiraAccounts(
   const parsedRange = JSON.parse(dateParams.time_range) as { since: string; until: string };
   const totalAccounts = accounts.length;
   let completedCount = 0;
+  let anyNetworkCall = false;
+  const streamedItems: MetaAccountCarteiraItem[] = [];
+  let lastStreamEmitAt = 0;
 
-  // 2. Processa todas as contas em lotes controlados (concorrência = 4, com cache TTL 5 min)
+  // 2. Processa todas as contas em lotes controlados (concorrência = 6, cache TTL 10 min, streaming progressivo)
   const carteiraItems = await runWithConcurrency(
     accounts,
     BATCH_CONCURRENCY,
@@ -1121,7 +1197,10 @@ export async function fetchCarteiraAccounts(
         ? { ...acc, ...baseCached.freshAccountMeta }
         : acc;
 
+      let didNetworkFetch = false;
       if (token && (!periodCached || !baseCached)) {
+        didNetworkFetch = true;
+        anyNetworkCall = true;
         try {
           const isPeriodTodayOnly =
             parsedRange.since === todayStr && parsedRange.until === todayStr;
@@ -1163,19 +1242,27 @@ export async function fetchCarteiraAccounts(
               ) - 1
             : -1;
 
-          // (C) Campanhas da conta com objective + adsets{optimization_goal,destination_type} para classificar Conversão vs Visita ao Perfil
+          // (C) Campanhas ativas/pausadas (exclui histórico DELETED/ARCHIVED para payload 80% menor e resposta muito mais rápida)
           const campaignsPromiseIdx = !baseCached
             ? promises.push(
                 metaGetWithRetry(`${GRAPH_API_BASE}/${actId}/campaigns`, {
                   access_token: token,
+                  effective_status: JSON.stringify([
+                    'ACTIVE',
+                    'PAUSED',
+                    'IN_PROCESS',
+                    'WITH_ISSUES',
+                    'PENDING_REVIEW',
+                    'CAMPAIGN_PAUSED'
+                  ]),
                   fields:
-                    'id,name,status,effective_status,objective,daily_budget,adsets.limit(10){optimization_goal,destination_type}',
-                  limit: 250
+                    'id,status,effective_status,objective,daily_budget,adsets.limit(5){optimization_goal,destination_type}',
+                  limit: 120
                 }).catch(() =>
                   metaGetWithRetry(`${GRAPH_API_BASE}/${actId}/campaigns`, {
                     access_token: token,
-                    fields: 'id,name,status,effective_status,objective,daily_budget',
-                    limit: 250
+                    fields: 'id,status,effective_status,objective,daily_budget',
+                    limit: 120
                   }).catch(() => ({ data: [] }))
                 )
               ) - 1
@@ -1580,7 +1667,7 @@ export async function fetchCarteiraAccounts(
         options.onProgress(completedCount, totalAccounts, clientCfg?.display_name || effectiveAccount.name);
       }
 
-      return {
+      const builtItem: MetaAccountCarteiraItem = {
         id: normId,
         raw_id: toActAccountId(normId),
         name: clientCfg?.display_name || effectiveAccount.name || `Conta ${normId}`,
@@ -1640,10 +1727,32 @@ export async function fetchCarteiraAccounts(
         health_reasons: health.health_reasons,
         sync_error: syncError
       };
+
+      // Streaming progressivo: exibe cards imediatamente conforme chegam da Meta API (incluindo itens já em cache)
+      streamedItems.push(builtItem);
+      if (options?.onPartialUpdate && anyNetworkCall) {
+        const nowEmit = Date.now();
+        if (
+          streamedItems.length <= 2 ||
+          nowEmit - lastStreamEmitAt >= 240 ||
+          completedCount === totalAccounts
+        ) {
+          lastStreamEmitAt = nowEmit;
+          options.onPartialUpdate(sortByHealthPriority(streamedItems));
+        }
+      }
+
+      if (didNetworkFetch && WORKER_PACE_MS > 0 && completedCount < totalAccounts) {
+        await sleep(WORKER_PACE_MS);
+      }
+
+      return builtItem;
     }
   );
 
-  persistSessionCaches();
+  if (anyNetworkCall) {
+    persistSessionCaches();
+  }
 
   // Salva no cache de gastos para o módulo Financeiro
   const spendCache = getCarteiraSpendCache();

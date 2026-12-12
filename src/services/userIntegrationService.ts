@@ -43,6 +43,11 @@ function readLocalIntegration(userId: string): MetaIntegrationRecord | null {
   }
 }
 
+export function getLocalUserMetaIntegrationSync(userId: string): MetaIntegrationRecord | null {
+  if (!userId) return null;
+  return readLocalIntegration(userId);
+}
+
 function writeLocalIntegration(userId: string, record: MetaIntegrationRecord): void {
   try {
     localStorage.setItem(`${LOCAL_INTEGRATION_PREFIX}${userId}`, JSON.stringify(record));
