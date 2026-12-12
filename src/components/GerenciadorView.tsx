@@ -54,6 +54,9 @@ interface GerenciadorViewProps {
   selectedAccountId?: string;
   setSelectedAccountId?: (id: string) => void;
   onRefresh?: () => void;
+  refreshNonce?: number;
+  onSyncStateChange?: (loading: boolean, progress?: { done: number; total: number } | null) => void;
+  onSyncComplete?: () => void;
 }
 
 export const GerenciadorView: React.FC<GerenciadorViewProps> = React.memo(({
@@ -71,6 +74,9 @@ export const GerenciadorView: React.FC<GerenciadorViewProps> = React.memo(({
   selectedAccountId,
   setSelectedAccountId,
   onRefresh,
+  refreshNonce = 0,
+  onSyncStateChange,
+  onSyncComplete,
 }) => {
   // Modo de visualização: 'carteira' (Padrão DashTF 2.0) | 'campanhas' (Drill-down detalhado)
   const [viewMode, setViewMode] = useState<'carteira' | 'campanhas'>('carteira');
@@ -113,24 +119,36 @@ export const GerenciadorView: React.FC<GerenciadorViewProps> = React.memo(({
     return found?.meta_cpl ?? null;
   }, [carteiraItems, selectedAccountId]);
 
-  // 1. Carregamento dos dados da Carteira de Contas em tempo real
-  const loadCarteira = useCallback(async () => {
+  // 1. Carregamento dos dados da Carteira de Contas em tempo real (com batching + cache TTL)
+  const lastRefreshNonceRef = React.useRef<number>(refreshNonce);
+
+  const loadCarteira = useCallback(async (force = false) => {
     if (!accounts || accounts.length === 0) return;
     setIsCarteiraLoading(true);
+    if (onSyncStateChange) onSyncStateChange(true, { done: 0, total: accounts.length });
     try {
       const activeConfig = metaConfig || getSavedMetaConfig();
-      const items = await fetchCarteiraAccounts(activeConfig, accounts, dateRange);
+      const items = await fetchCarteiraAccounts(activeConfig, accounts, dateRange, {
+        forceRefresh: force,
+        onProgress: (done, total) => {
+          if (onSyncStateChange) onSyncStateChange(true, { done, total });
+        }
+      });
       setCarteiraItems(items);
+      if (onSyncComplete) onSyncComplete();
     } catch (err) {
       console.error('Erro ao sincronizar dados da carteira:', err);
     } finally {
       setIsCarteiraLoading(false);
+      if (onSyncStateChange) onSyncStateChange(false, null);
     }
-  }, [accounts, metaConfig, dateRange]);
+  }, [accounts, metaConfig, dateRange, onSyncStateChange, onSyncComplete]);
 
   useEffect(() => {
-    loadCarteira();
-  }, [loadCarteira]);
+    const isForced = refreshNonce !== lastRefreshNonceRef.current;
+    lastRefreshNonceRef.current = refreshNonce;
+    loadCarteira(isForced);
+  }, [loadCarteira, refreshNonce]);
 
   // Atualização reativa de Meta de CPL salva no Supabase
   const handleMetaCplUpdated = useCallback((accountId: string, newMetaCpl: number) => {
@@ -468,8 +486,11 @@ export const GerenciadorView: React.FC<GerenciadorViewProps> = React.memo(({
 
           <button
             onClick={() => {
-              loadCarteira();
-              if (onRefresh) onRefresh();
+              if (onRefresh) {
+                onRefresh();
+              } else {
+                loadCarteira(true);
+              }
             }}
             disabled={isCarteiraLoading || isLoading}
             className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors ml-1"

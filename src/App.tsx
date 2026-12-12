@@ -1,53 +1,39 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
-import { GerenciadorView } from './components/GerenciadorView';
+import { ControlTowerView } from './components/ControlTowerView';
 import { IntegrationsView } from './components/IntegrationsView';
-import { GestaoTarefasView } from './components/GestaoTarefasView';
-import { FinanceiroView } from './components/FinanceiroView';
-import { AIAssistantSidebar } from './components/AIAssistantSidebar';
-import { AISettingsModal } from './components/AISettingsModal';
-import { useAiContext } from './hooks/useAiContext';
-import { MetaDebugModal } from './components/MetaDebugModal';
-import { 
-  fetchAgencyPortfolio, 
-  AgencyPortfolioItem 
+import {
+  fetchAgencyPortfolio,
+  AgencyPortfolioItem
 } from './services/agencyPortfolioService';
-import { 
-  getSavedMetaConfig, 
+import {
+  getSavedMetaConfig,
   saveMetaConfig,
-  fetchCampaigns, 
-  fetchAdSets, 
-  fetchAds, 
-  fetchAccountInsights,
-  computeSummaryMetrics, 
-  fetchAdAccounts,
-  extractLeadsFromActions,
-  ADMIN_META_TOKEN,
-  BM_ACCOUNTS_DICTIONARY
+  fetchAllMultiBmAccounts,
+  ADMIN_META_TOKEN
 } from './services/metaDataEngine';
-import { 
-  fetchUserMetaToken 
+import { fetchBmConnections } from './services/bmRegistryService';
+import {
+  fetchUserMetaIntegration,
+  saveUserMetaIntegration
 } from './services/userIntegrationService';
-import { 
-  MetaConfig, 
-  MetaAdAccount, 
-  MetaCampaign, 
-  MetaAdSet, 
-  MetaAd, 
-  GerenciadorSummary 
-} from './types/meta';
-
+import {
+  consumeOAuthCallbackFromUrl,
+  exchangeMetaOAuthCode
+} from './services/metaOAuthService';
+import { MetaConfig, MetaAdAccount, BmConnection, MetaSyncDiagnostics } from './types/meta';
 import { LoginView } from './components/LoginView';
 import { supabase } from './lib/supabase';
 import { Loader2 } from 'lucide-react';
 import { DateRange } from './components/DateRangePicker';
-import { getTodayRange, getThisMonthRange } from './utils/timezone';
-import { 
-  fetchHybridCampaigns, 
-  sync7DaysAttributionWindow, 
-  purgeExpiredSnapshots 
-} from './services/meta/dailyInsightsEngine';
+import {
+  DatePresetId,
+  getTodayRange,
+  getRangeByPreset,
+  detectPresetForRange
+} from './utils/timezone';
+import { clearCarteiraCache } from './services/carteiraEngine';
 import { getLocalAuthUser, clearLocalAuthUser } from './services/systemUsers';
 
 export function App() {
@@ -56,16 +42,36 @@ export function App() {
   const [isAuthChecking, setIsAuthChecking] = useState<boolean>(true);
 
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
-  const [activeTab, setActiveTab] = useState<'gerenciador' | 'tarefas' | 'financeiro' | 'integracoes'>('gerenciador');
-  const [activeLevel, setActiveLevel] = useState<string>('campanhas');
+  const [activeTab, setActiveTab] = useState<'gerenciador' | 'integracoes'>('gerenciador');
   const [metaConfig, setMetaConfig] = useState<MetaConfig>(getSavedMetaConfig());
-  const [accounts, setAccounts] = useState<MetaAdAccount[]>(() => BM_ACCOUNTS_DICTIONARY['1098475893049001'] || []);
-  const [selectedAccountId, setSelectedAccountId] = useState<string>(metaConfig.selectedAccountId || '1115861513053539');
+  const [accounts, setAccounts] = useState<MetaAdAccount[]>([]);
+  const [extraBms, setExtraBms] = useState<BmConnection[]>([]);
+  const [accountTokenMap, setAccountTokenMap] = useState<Record<string, string>>({});
+  const [syncDiagnostics, setSyncDiagnostics] = useState<MetaSyncDiagnostics | null>(null);
+  const [isAccountsSyncing, setIsAccountsSyncing] = useState<boolean>(false);
+  const [isIntegrationLoaded, setIsIntegrationLoaded] = useState<boolean>(false);
+  const [oauthNotice, setOauthNotice] = useState<{
+    type: 'loading' | 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const oauthInProgressRef = useRef<boolean>(false);
+  const oauthProcessedCodeRef = useRef<string | null>(null);
+  const syncSeqRef = useRef<number>(0);
+  const syncMultiBmRef = useRef<
+    (customBms?: BmConnection[], tokenOverride?: string) => Promise<any>
+  >(async () => null);
+  const [selectedAccountId, setSelectedAccountId] = useState<string>(
+    metaConfig.selectedAccountId || '1115861513053539'
+  );
 
   // Carteira de clientes gerenciados (salva no Supabase agency_portfolio)
   const [portfolioItems, setPortfolioItems] = useState<AgencyPortfolioItem[]>([]);
 
-  const loadPortfolio = useCallback(async () => {
+  const loadPortfolio = useCallback(async (updatedItems?: AgencyPortfolioItem[]) => {
+    if (Array.isArray(updatedItems)) {
+      setPortfolioItems(updatedItems);
+      return;
+    }
     try {
       const items = await fetchAgencyPortfolio();
       if (items && items.length > 0) {
@@ -76,92 +82,149 @@ export function App() {
     }
   }, []);
 
+  const loadExtraBms = useCallback(async () => {
+    try {
+      const bms = await fetchBmConnections();
+      setExtraBms(bms);
+      return bms;
+    } catch (e) {
+      console.warn('Falha ao carregar BMs adicionais:', e);
+      return [];
+    }
+  }, []);
+
   useEffect(() => {
     loadPortfolio();
-  }, [loadPortfolio]);
+    loadExtraBms();
+  }, [loadPortfolio, loadExtraBms]);
 
-  // Contas da carteira gerenciada ativa
+  // Carrega contas de anúncios em tempo real de todas as BMs (token principal / Facebook OAuth + BMs extras)
+  const syncMultiBmAccounts = useCallback(
+    async (customBms?: BmConnection[], tokenOverride?: string) => {
+      const token = (tokenOverride ?? metaConfig.accessToken)?.trim() || ADMIN_META_TOKEN;
+      if (!token) return null;
+
+      const seq = ++syncSeqRef.current;
+      const bmsToUse = customBms ?? extraBms;
+      setIsAccountsSyncing(true);
+      try {
+        const result = await fetchAllMultiBmAccounts(token, bmsToUse);
+        if (seq !== syncSeqRef.current) {
+          return null;
+        }
+        setAccounts(result.accounts || []);
+        setAccountTokenMap(result.accountTokenMap || {});
+        setSyncDiagnostics(result.diagnostics || null);
+        if (result.diagnostics?.grantedPermissions?.length) {
+          setMetaConfig(prev => {
+            const prevKey = (prev.grantedPermissions || []).join(',');
+            const nextKey = result.diagnostics.grantedPermissions.join(',');
+            if (prevKey === nextKey) return prev;
+            return { ...prev, grantedPermissions: result.diagnostics.grantedPermissions };
+          });
+        }
+        return result;
+      } catch (err) {
+        console.warn('Falha ao sincronizar contas Multi-BM:', err);
+        return null;
+      } finally {
+        if (seq === syncSeqRef.current) {
+          setIsAccountsSyncing(false);
+        }
+      }
+    },
+    [metaConfig.accessToken, extraBms]
+  );
+
+  useEffect(() => {
+    syncMultiBmRef.current = syncMultiBmAccounts;
+  }, [syncMultiBmAccounts]);
+
+  useEffect(() => {
+    if (isAuthChecking || !session?.user?.id || !isIntegrationLoaded) return;
+    if (oauthInProgressRef.current || new URLSearchParams(window.location.search).has('code')) {
+      return;
+    }
+    syncMultiBmAccounts();
+  }, [syncMultiBmAccounts, isAuthChecking, session?.user?.id, isIntegrationLoaded]);
+
+  // Contas da carteira gerenciada ativa (enriquecidas com metadados de BM e pagamento da Meta)
   const managedAccounts = useMemo(() => {
     if (portfolioItems.length > 0) {
       return portfolioItems.map(p => {
         const match = accounts.find(a => a.id === p.account_id);
-        return match || {
-          id: p.account_id,
-          raw_id: `act_${p.account_id}`,
-          name: p.account_name,
-          account_status: 1,
-          currency: 'BRL',
-          timezone_name: 'America/Sao_Paulo'
-        };
+        return (
+          match || {
+            id: p.account_id,
+            raw_id: `act_${p.account_id}`,
+            name: p.account_name,
+            account_status: 1,
+            currency: 'BRL',
+            timezone_name: 'America/Sao_Paulo'
+          }
+        );
       });
     }
     return accounts;
   }, [portfolioItems, accounts]);
 
-  // Sincroniza a conta selecionada para que pertença à carteira gerenciada
   useEffect(() => {
     if (managedAccounts.length > 0 && !managedAccounts.some(a => a.id === selectedAccountId)) {
       setSelectedAccountId(managedAccounts[0].id);
     }
   }, [managedAccounts, selectedAccountId]);
 
-  // Carrega contas de anúncios em tempo real via Meta Graph API
-  useEffect(() => {
-    const token = metaConfig.accessToken?.trim() || ADMIN_META_TOKEN;
-    if (!token) return;
-
-    fetchAdAccounts(token)
-      .then((fetchedAccs) => {
-        if (fetchedAccs && fetchedAccs.length > 0) {
-          setAccounts(fetchedAccs);
-        }
-      })
-      .catch((err) => {
-        console.warn('Falha ao sincronizar contas de anúncios:', err);
-      });
-  }, [metaConfig.accessToken]);
-
   const selectedAccObj = managedAccounts.find(a => a.id === selectedAccountId);
   const accountTimezone = selectedAccObj?.timezone_name || 'America/Sao_Paulo';
 
-  // Visão "Este mês" como padrão pré-definido / preferência
+  // Visão "Hoje" como padrão inicial (com persistência por preset para não congelar datas antigas)
   const [dateRange, setDateRange] = useState<DateRange>(() => {
     try {
-      const saved = localStorage.getItem('dashtf_date_range_pref');
+      const saved = localStorage.getItem('dashtf_date_range_pref_v2');
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (parsed?.startDate && parsed?.endDate) return parsed;
+        if (parsed?.presetId) {
+          return getRangeByPreset(parsed.presetId as DatePresetId, accountTimezone);
+        }
+        if (parsed?.startDate && parsed?.endDate) {
+          return parsed;
+        }
       }
     } catch {}
-    return getThisMonthRange(accountTimezone);
+    return getTodayRange(accountTimezone);
   });
 
-  const handleDateRangeChange = useCallback((newRange: DateRange) => {
-    setDateRange(newRange);
-    try {
-      localStorage.setItem('dashtf_date_range_pref', JSON.stringify(newRange));
-    } catch {}
-  }, []);
+  const handleDateRangeChange = useCallback(
+    (newRange: DateRange) => {
+      const detectedPreset =
+        newRange.presetId !== undefined
+          ? newRange.presetId
+          : detectPresetForRange(newRange.startDate, newRange.endDate, accountTimezone);
+      const normalizedRange: DateRange = { ...newRange, presetId: detectedPreset };
+      setDateRange(normalizedRange);
+      try {
+        localStorage.setItem(
+          'dashtf_date_range_pref_v2',
+          JSON.stringify(
+            detectedPreset
+              ? { presetId: detectedPreset }
+              : {
+                  startDate: normalizedRange.startDate,
+                  endDate: normalizedRange.endDate,
+                  label: normalizedRange.label
+                }
+          )
+        );
+      } catch {}
+    },
+    [accountTimezone]
+  );
 
-  const [campaigns, setCampaigns] = useState<MetaCampaign[]>([]);
-  const [adsets, setAdSets] = useState<MetaAdSet[]>([]);
-  const [ads, setAds] = useState<MetaAd[]>([]);
-  const [summary, setSummary] = useState<GerenciadorSummary>(computeSummaryMetrics([]));
-  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [carteiraRefreshNonce, setCarteiraRefreshNonce] = useState<number>(0);
+  const [isCarteiraSyncing, setIsCarteiraSyncing] = useState<boolean>(false);
+  const [syncProgress, setSyncProgress] = useState<{ done: number; total: number } | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [isDebugOpen, setIsDebugOpen] = useState<boolean>(false);
-  const [isAiSettingsOpen, setIsAiSettingsOpen] = useState<boolean>(false);
   const [lastUpdatedTime, setLastUpdatedTime] = useState<string>(new Date().toLocaleString('pt-BR'));
-
-  // Contexto da tela em tempo real para o Assistente de IA (Fase 4 - alimentado pela carteira gerenciada)
-  const { context: aiContext } = useAiContext({
-    activeTab,
-    accounts: managedAccounts,
-    selectedAccountId,
-    summary,
-    ads,
-    campaigns
-  });
 
   // 1. Check Supabase Auth Session and System User Session Persistence on App Mount
   useEffect(() => {
@@ -189,7 +252,9 @@ export function App() {
       setIsAuthChecking(false);
     });
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, currentSession) => {
+    const {
+      data: { subscription }
+    } = supabase.auth.onAuthStateChange((_event, currentSession) => {
       if (currentSession) {
         setSession(currentSession);
       } else {
@@ -209,30 +274,50 @@ export function App() {
     return () => subscription.unsubscribe();
   }, []);
 
-  // 1.b Load User Meta Integration Token from Supabase user_integrations table on Session
+  // 1.b Load User Meta Integration (token + expiração 60d + perfil Facebook) from Supabase on Session
   useEffect(() => {
-    if (!session?.user?.id) return;
+    if (!session?.user?.id) {
+      setIsIntegrationLoaded(false);
+      return;
+    }
+    // Se acabou de voltar do OAuth do Facebook, não sobrescreve com o token antigo
+    if (oauthInProgressRef.current || new URLSearchParams(window.location.search).has('code')) {
+      return;
+    }
 
     let isMounted = true;
-    const userId = session.user.id;
-    const userEmail = session.user.email;
-
-    fetchUserMetaToken(userId, userEmail)
-      .then((dbToken) => {
-        if (!isMounted || !dbToken) return;
-        setMetaConfig((prev) => {
-          if (prev.accessToken === dbToken && prev.isConnected) {
-            return prev; // Preserve identity to avoid downstream re-renders
+    fetchUserMetaIntegration(session.user.id, session.user.email)
+      .then(record => {
+        if (!isMounted || oauthInProgressRef.current || !record?.meta_access_token) return;
+        setMetaConfig(prev => {
+          if (
+            prev.accessToken === record.meta_access_token &&
+            prev.tokenExpiresAt === record.token_expires_at &&
+            prev.fbUserName === record.fb_user_name &&
+            prev.tokenSource === (record.token_source || 'manual_token') &&
+            prev.isConnected
+          ) {
+            return prev;
           }
           return {
             ...prev,
-            accessToken: dbToken,
-            isConnected: true
+            accessToken: record.meta_access_token,
+            isConnected: true,
+            tokenSource: record.token_source || 'manual_token',
+            tokenExpiresAt: record.token_expires_at ?? null,
+            fbUserId: record.fb_user_id ?? null,
+            fbUserName: record.fb_user_name ?? null,
+            fbAvatarUrl: record.fb_avatar_url ?? null
           };
         });
       })
-      .catch((err) => {
-        console.error('Falha ao sincronizar token da Meta:', err);
+      .catch(err => {
+        console.error('Falha ao sincronizar integração Meta:', err);
+      })
+      .finally(() => {
+        if (isMounted) {
+          setIsIntegrationLoaded(true);
+        }
       });
 
     return () => {
@@ -240,131 +325,150 @@ export function App() {
     };
   }, [session?.user?.id, session?.user?.email]);
 
-  // Trigger 60-day retention purger on app mount
+  // 1.c Processa o retorno do Login com Facebook (?code=...&state=...)
+  // Não usa cleanup `cancelled` dependente de syncMultiBmAccounts para nunca abortar a troca em voo
   useEffect(() => {
-    purgeExpiredSnapshots(60);
-  }, []);
+    const userId = session?.user?.id;
+    if (!userId) return;
 
-  // Midnight Reactivity Check: Auto-advance date filters when account timezone crosses midnight
+    const callback = consumeOAuthCallbackFromUrl();
+    if (callback.type === 'none') return;
+
+    setActiveTab('integracoes');
+
+    if (callback.type === 'error') {
+      setOauthNotice({ type: 'error', text: callback.message });
+      return;
+    }
+
+    if (oauthProcessedCodeRef.current === callback.code) return;
+    oauthProcessedCodeRef.current = callback.code;
+    oauthInProgressRef.current = true;
+
+    setOauthNotice({
+      type: 'loading',
+      text: 'Conectando seu perfil do Facebook e gerando token de 60 dias...'
+    });
+
+    (async () => {
+      try {
+        const exchanged = await exchangeMetaOAuthCode(callback.code);
+
+        await saveUserMetaIntegration(userId, {
+          meta_access_token: exchanged.access_token,
+          token_source: 'facebook_oauth',
+          token_expires_at: exchanged.expires_at,
+          fb_user_id: exchanged.fb_user?.id ?? null,
+          fb_user_name: exchanged.fb_user?.name ?? null,
+          fb_avatar_url: exchanged.fb_user?.avatar_url ?? null
+        });
+
+        const nowStr = new Date().toLocaleString('pt-BR');
+        setMetaConfig(prev => ({
+          ...prev,
+          accessToken: exchanged.access_token,
+          isConnected: true,
+          tokenSource: 'facebook_oauth',
+          tokenExpiresAt: exchanged.expires_at,
+          fbUserId: exchanged.fb_user?.id ?? null,
+          fbUserName: exchanged.fb_user?.name ?? null,
+          fbAvatarUrl: exchanged.fb_user?.avatar_url ?? null,
+          grantedPermissions: exchanged.granted_permissions || [],
+          lastSyncedAt: nowStr,
+          lastValidationAt: nowStr
+        }));
+        setIsIntegrationLoaded(true);
+
+        clearCarteiraCache();
+        setOauthNotice({
+          type: 'loading',
+          text: `Facebook conectado (${exchanged.fb_user?.name || 'Perfil'})! Carregando todas as suas BMs e contas...`
+        });
+
+        const syncRes = await syncMultiBmRef.current(undefined, exchanged.access_token);
+        const totalAccs = syncRes?.accounts?.length ?? 0;
+        const totalBms = syncRes?.businesses?.length ?? 0;
+        const daysValid = Math.max(1, Math.round((exchanged.expires_in || 5184000) / 86400));
+        const diagWarnings: string[] = syncRes?.diagnostics?.warnings || [];
+
+        if (totalAccs === 0 || diagWarnings.length > 0) {
+          setOauthNotice({
+            type: totalAccs > 0 ? 'success' : 'error',
+            text:
+              totalAccs > 0
+                ? `Conectado (${exchanged.fb_user?.name || 'Perfil'})! ${totalAccs} conta(s) em ${totalBms} BM(s) carregadas (~${daysValid} dias). Aviso: ${diagWarnings[0]}`
+                : `Facebook conectado (${exchanged.fb_user?.name || 'Perfil'}), mas 0 contas foram retornadas. ${diagWarnings[0] || 'Verifique se concedeu ads_read e business_management.'}`
+          });
+        } else {
+          setOauthNotice({
+            type: 'success',
+            text: `Conectado com Facebook (${exchanged.fb_user?.name || 'Perfil'})! ${totalAccs} conta(s) encontradas em ${totalBms} BM(s). Token válido por ~${daysValid} dias.`
+          });
+        }
+      } catch (err: any) {
+        setOauthNotice({
+          type: 'error',
+          text: err?.message || 'Erro ao concluir conexão com o Facebook.'
+        });
+      } finally {
+        oauthInProgressRef.current = false;
+      }
+    })();
+  }, [session?.user?.id]);
+
+  // Midnight Reactivity Check: Auto-advance rolling date presets when account timezone crosses midnight
   useEffect(() => {
     const interval = setInterval(() => {
-      const freshToday = getTodayRange(accountTimezone);
-      const freshThisMonth = getThisMonthRange(accountTimezone);
-      setDateRange((prev) => {
-        if (prev.label.startsWith('Hoje') && prev.startDate !== freshToday.startDate) {
-          console.log(`🌙 [MIDNIGHT REACTIVITY] Account timezone crossed midnight! Advancing filter to ${freshToday.startDate}`);
-          return freshToday;
-        }
-        if (prev.startDate === freshThisMonth.startDate && prev.endDate !== freshThisMonth.endDate) {
-          console.log(`🌙 [MIDNIGHT REACTIVITY] Advancing Este Mês filter to ${freshThisMonth.endDate}`);
-          return freshThisMonth;
+      setDateRange(prev => {
+        const activePreset =
+          prev.presetId || detectPresetForRange(prev.startDate, prev.endDate, accountTimezone);
+        if (!activePreset) return prev;
+        const fresh = getRangeByPreset(activePreset, accountTimezone);
+        if (fresh.startDate !== prev.startDate || fresh.endDate !== prev.endDate) {
+          return fresh;
         }
         return prev;
       });
-    }, 30000); // Check every 30 seconds
+    }, 30000);
 
     return () => clearInterval(interval);
   }, [accountTimezone]);
 
-  const handleSelectAccount = useCallback((accId: string) => {
-    const accObj = accounts.find(a => a.id === accId);
-    setMetaConfig((prev) => {
-      const updatedConfig: MetaConfig = {
-        ...prev,
-        selectedAccountId: accId,
-        accountName: accObj ? accObj.name : prev.accountName
-      };
-      saveMetaConfig(updatedConfig);
-      return updatedConfig;
-    });
-    setSelectedAccountId(accId);
-  }, [accounts]);
+  const handleSelectAccount = useCallback(
+    (accId: string) => {
+      const accObj = accounts.find(a => a.id === accId);
+      setMetaConfig(prev => {
+        const updatedConfig: MetaConfig = {
+          ...prev,
+          selectedAccountId: accId,
+          accountName: accObj ? accObj.name : prev.accountName
+        };
+        saveMetaConfig(updatedConfig);
+        return updatedConfig;
+      });
+      setSelectedAccountId(accId);
+    },
+    [accounts]
+  );
 
-  const loadAllData = useCallback(async () => {
-    setIsLoading(true);
-    try {
-      const currentConfig: MetaConfig = {
-        ...metaConfig,
-        selectedAccountId: selectedAccountId
-      };
-
-      // Hybrid Orchestration: 100% DB for past, Live for Today, Combined for Ranges
-      const [campData, adsetData, accInsights] = await Promise.all([
-        fetchHybridCampaigns(currentConfig, dateRange, fetchCampaigns),
-        fetchAdSets(currentConfig, undefined, dateRange),
-        fetchAccountInsights(currentConfig, dateRange)
-      ]);
-
-      const adData = await fetchAds(currentConfig, adsetData, dateRange);
-
-      setCampaigns(campData);
-      setAdSets(adsetData);
-      setAds(adData);
-
-      const baseSummary = computeSummaryMetrics(campData);
-
-      // Strictly map account level KPI insights
-      if (accInsights) {
-        if (accInsights.spend !== undefined && accInsights.spend !== null) {
-          baseSummary.investimentoTotal = parseFloat(accInsights.spend);
-        }
-        if (accInsights.impressions) {
-          baseSummary.impressioesTotal = parseInt(accInsights.impressions);
-        }
-
-        // Inline Link Clicks for Cliques no Link (Not generic clicks)
-        const inlineClicks = accInsights.inline_link_clicks !== undefined
-          ? parseInt(accInsights.inline_link_clicks)
-          : (accInsights.clicks ? parseInt(accInsights.clicks) : null);
-        baseSummary.cliquesTotal = inlineClicks;
-
-        // Inline Link Click CTR for CTR Médio
-        if (accInsights.inline_link_click_ctr !== undefined) {
-          baseSummary.ctrMedio = parseFloat(parseFloat(accInsights.inline_link_click_ctr).toFixed(2));
-        } else if (accInsights.ctr) {
-          baseSummary.ctrMedio = parseFloat(parseFloat(accInsights.ctr).toFixed(2));
-        }
-
-        // CPC Médio (Cost per link click)
-        if (accInsights.cpc !== undefined) {
-          baseSummary.cpcMedio = parseFloat(parseFloat(accInsights.cpc).toFixed(2));
-        } else if (accInsights.spend && inlineClicks) {
-          baseSummary.cpcMedio = parseFloat((parseFloat(accInsights.spend) / inlineClicks).toFixed(2));
-        }
-
-        // Strict Lead Action Extraction for Account Card
-        if (accInsights.actions) {
-          const accLeads = extractLeadsFromActions(accInsights.actions);
-          baseSummary.leadsTotal = accLeads.count > 0 ? accLeads.count : null;
-          if (accLeads.count > 0 && baseSummary.investimentoTotal) {
-            baseSummary.cpaMedio = parseFloat((baseSummary.investimentoTotal / accLeads.count).toFixed(2));
-          } else {
-            baseSummary.cpaMedio = null;
-          }
-        }
-      }
-
-      setSummary(baseSummary);
-      setLastUpdatedTime(new Date().toLocaleString('pt-BR'));
-    } catch (e) {
-      console.error('Error in Meta Data Integrity Engine:', e);
-    } finally {
-      setIsLoading(false);
+  const handleGlobalForceRefresh = useCallback(() => {
+    clearCarteiraCache();
+    if (activeTab === 'integracoes' || accounts.length === 0) {
+      syncMultiBmAccounts();
     }
-  }, [metaConfig, selectedAccountId, dateRange]);
+    setCarteiraRefreshNonce(n => n + 1);
+  }, [activeTab, accounts.length, syncMultiBmAccounts]);
 
-  useEffect(() => {
-    loadAllData();
-  }, [loadAllData]);
+  const handleCarteiraSyncStateChange = useCallback(
+    (loading: boolean, progress?: { done: number; total: number } | null) => {
+      setIsCarteiraSyncing(loading);
+      setSyncProgress(progress ?? null);
+    },
+    []
+  );
 
-  const handleToggleCampaignStatus = useCallback((campaignId: string) => {
-    setCampaigns((prev) =>
-      prev.map((c) =>
-        c.id === campaignId
-          ? { ...c, status: c.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE' }
-          : c
-      )
-    );
+  const handleCarteiraSyncComplete = useCallback(() => {
+    setLastUpdatedTime(new Date().toLocaleString('pt-BR'));
   }, []);
 
   const handleLogout = useCallback(async () => {
@@ -374,12 +478,29 @@ export function App() {
   }, []);
 
   const handleToggleSidebarCollapse = useCallback(() => {
-    setIsSidebarCollapsed((prev) => !prev);
+    setIsSidebarCollapsed(prev => !prev);
   }, []);
 
   const handleTabChange = useCallback((tab: string) => {
-    setActiveTab(tab as any);
+    if (tab === 'gerenciador' || tab === 'integracoes') {
+      setActiveTab(tab);
+    }
   }, []);
+
+  const handleMultiBmSynced = useCallback(
+    (
+      syncedAccounts: MetaAdAccount[],
+      tokenMap: Record<string, string>,
+      diagnostics?: MetaSyncDiagnostics | null
+    ) => {
+      setAccounts(syncedAccounts || []);
+      setAccountTokenMap(tokenMap || {});
+      if (diagnostics !== undefined) {
+        setSyncDiagnostics(diagnostics);
+      }
+    },
+    []
+  );
 
   // 2. Initial Auth Session Checking Splash Guard
   if (isAuthChecking) {
@@ -398,7 +519,7 @@ export function App() {
   // 3. Unauthenticated State Guard -> Render Login Screen
   if (!session) {
     return (
-      <LoginView 
+      <LoginView
         onLoginSuccess={() => {
           const currentLocal = getLocalAuthUser();
           if (currentLocal) {
@@ -411,28 +532,23 @@ export function App() {
               setSession(newSession);
             });
           }
-        }} 
+        }}
       />
     );
   }
 
-  // 4. Authenticated State -> Render Full Dashboard
+  // 4. Authenticated State -> Render Clean Control Tower Dashboard (Dark Sidebar + White Workspace)
   return (
-    <div className="flex min-h-screen bg-brand-bg text-white font-sans selection:bg-brand-neon selection:text-black">
-      {/* Sidebar Navigation */}
+    <div className="flex h-screen overflow-hidden bg-white text-zinc-900 font-sans selection:bg-brand-neon selection:text-black">
       <Sidebar
         activeTab={activeTab}
         setActiveTab={handleTabChange}
-        activeLevel={activeLevel}
-        setActiveLevel={setActiveLevel}
         onLogout={handleLogout}
         isCollapsed={isSidebarCollapsed}
         onToggleCollapse={handleToggleSidebarCollapse}
       />
 
-      {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-w-0 overflow-y-auto">
-        {/* Header Bar */}
+      <div className="flex-1 flex flex-col min-w-0 overflow-y-auto bg-white">
         <Header
           activeTab={activeTab}
           metaConfig={metaConfig}
@@ -441,42 +557,30 @@ export function App() {
           setSelectedAccountId={handleSelectAccount}
           dateRange={dateRange}
           setDateRange={handleDateRangeChange}
-          onRefresh={loadAllData}
-          isLoading={isLoading}
+          onRefresh={handleGlobalForceRefresh}
+          isLoading={isCarteiraSyncing}
+          syncProgress={syncProgress}
           searchQuery={searchQuery}
           setSearchQuery={setSearchQuery}
-          onOpenDebug={() => setIsDebugOpen(true)}
+          onOpenDebug={() => {}}
           lastUpdatedTime={lastUpdatedTime}
           session={session}
+          onNavigateIntegrations={() => setActiveTab('integracoes')}
         />
 
-        {/* Dynamic Screen View */}
         <main className="flex-1 pb-12">
           {activeTab === 'gerenciador' && (
-            <GerenciadorView
-              summary={summary}
-              campaigns={campaigns}
-              adsets={adsets}
-              ads={ads}
-              activeLevel={activeLevel}
-              setActiveLevel={setActiveLevel}
-              onToggleCampaignStatus={handleToggleCampaignStatus}
-              isLoading={isLoading}
-              accounts={managedAccounts}
+            <ControlTowerView
+              accounts={isIntegrationLoaded ? managedAccounts : []}
               metaConfig={metaConfig}
               dateRange={dateRange}
-              selectedAccountId={selectedAccountId}
-              setSelectedAccountId={handleSelectAccount}
-              onRefresh={loadAllData}
+              extraBms={extraBms}
+              accountTokenMap={accountTokenMap}
+              refreshNonce={carteiraRefreshNonce}
+              onSyncStateChange={handleCarteiraSyncStateChange}
+              onSyncComplete={handleCarteiraSyncComplete}
+              onNavigateTab={handleTabChange}
             />
-          )}
-
-          {activeTab === 'tarefas' && (
-            <GestaoTarefasView accounts={managedAccounts} />
-          )}
-
-          {activeTab === 'financeiro' && (
-            <FinanceiroView accounts={managedAccounts} />
           )}
 
           {activeTab === 'integracoes' && (
@@ -486,30 +590,17 @@ export function App() {
               setMetaConfig={setMetaConfig}
               accounts={accounts}
               setAccounts={setAccounts}
-              onRefreshData={loadAllData}
+              extraBms={extraBms}
+              syncDiagnostics={syncDiagnostics}
+              isAccountsSyncing={isAccountsSyncing}
+              onMultiBmSynced={handleMultiBmSynced}
+              onRefreshData={handleGlobalForceRefresh}
               onPortfolioUpdated={loadPortfolio}
+              oauthNotice={oauthNotice}
+              onClearOAuthNotice={() => setOauthNotice(null)}
             />
           )}
         </main>
-
-        {/* Meta Data Debug Engine Modal */}
-        <MetaDebugModal
-          isOpen={isDebugOpen}
-          onClose={() => setIsDebugOpen(false)}
-          config={metaConfig}
-        />
-
-        {/* Assistente de Tráfego com IA Nativo (Fase 4) */}
-        <AIAssistantSidebar
-          context={aiContext}
-          onOpenSettings={() => setIsAiSettingsOpen(true)}
-        />
-
-        {/* Modal de Configuração de Chave de API da IA */}
-        <AISettingsModal
-          isOpen={isAiSettingsOpen}
-          onClose={() => setIsAiSettingsOpen(false)}
-        />
       </div>
     </div>
   );

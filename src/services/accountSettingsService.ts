@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabase';
+import { upsertClientConfig } from './clientConfigService';
 
 export interface AccountSetting {
   account_id: string;
@@ -68,26 +69,12 @@ export async function fetchAccountSettingsMap(): Promise<Record<string, number>>
 export async function upsertAccountMetaCpl(accountId: string, metaCpl: number): Promise<boolean> {
   if (!accountId) return false;
 
-  // 1. Atualização Otimista no Cache Local
+  // 1. Atualização Otimista no Cache Local + Config Unificada da Torre de Controle
   setLocalCache(accountId, metaCpl);
 
-  // 2. Upsert no Supabase
+  // 2. Upsert no Supabase via clientConfigService (mantendo colunas estendidas intactas)
   try {
-    const { error } = await supabase
-      .from('account_settings')
-      .upsert(
-        {
-          account_id: accountId,
-          meta_cpl: metaCpl,
-          updated_at: new Date().toISOString()
-        },
-        { onConflict: 'account_id' }
-      );
-
-    if (error) {
-      console.warn(`Aviso ao persistir meta_cpl no Supabase para conta ${accountId}:`, error.message);
-      return false;
-    }
+    await upsertClientConfig(accountId, { meta_cpl: metaCpl });
     return true;
   } catch (err: any) {
     console.warn(`Erro de rede ao salvar meta_cpl no Supabase para conta ${accountId}:`, err?.message || err);

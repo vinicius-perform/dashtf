@@ -1,45 +1,43 @@
 import React from 'react';
 import { Logo } from './Logo';
-import { 
-  LayoutDashboard, 
-  CalendarCheck,
-  Wallet,
-  Link2, 
-  Settings,
+import {
+  Activity,
+  Building2,
   LogOut
 } from 'lucide-react';
 
 interface SidebarProps {
   activeTab: string;
   setActiveTab: (tab: string) => void;
-  activeLevel?: string;
-  setActiveLevel?: (level: string) => void;
   onLogout?: () => void;
   isCollapsed?: boolean;
   onToggleCollapse?: () => void;
 }
 
-export const Sidebar: React.FC<SidebarProps> = React.memo(({ 
-  activeTab, 
+export const Sidebar: React.FC<SidebarProps> = React.memo(({
+  activeTab,
   setActiveTab,
-  activeLevel,
-  setActiveLevel,
   onLogout,
   isCollapsed = false,
   onToggleCollapse
 }) => {
   return (
-    <aside 
-      className={`bg-brand-sidebar border-r border-brand-border flex flex-col shrink-0 min-h-screen select-none transition-all duration-300 ease-in-out ${
-        isCollapsed ? 'w-20' : 'w-64'
+    <aside
+      className={`bg-brand-sidebar border-r border-brand-border flex flex-col shrink-0 sticky top-0 h-screen select-none transition-all duration-300 ease-in-out ${
+        isCollapsed ? 'w-20' : 'w-60'
       }`}
     >
       {/* Top Brand Logo Header */}
-      <div className={`p-4 border-b border-brand-border flex items-center ${isCollapsed ? 'justify-center flex-col gap-3' : 'justify-between'}`}>
+      <div
+        className={`p-4 border-b border-brand-border flex items-center ${
+          isCollapsed ? 'justify-center flex-col gap-3' : 'justify-between'
+        }`}
+      >
         <Logo collapsed={isCollapsed} />
-        <button 
+        <button
+          type="button"
           onClick={onToggleCollapse}
-          className="text-brand-textMuted hover:text-white p-1.5 rounded-lg hover:bg-zinc-800 transition-colors"
+          className="text-brand-textMuted hover:text-white p-1.5 rounded-lg hover:bg-zinc-800 transition-colors cursor-pointer"
           title={isCollapsed ? 'Expandir menu' : 'Recolher menu'}
         >
           <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -48,96 +46,67 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
         </button>
       </div>
 
-      {/* Menu Navigation */}
-      <div className="flex-1 overflow-y-auto px-3 py-4 space-y-6">
-        <div>
-          {!isCollapsed && (
-            <div className="px-3 mb-2 text-[11px] font-bold text-brand-textMuted uppercase tracking-wider transition-opacity duration-200">
-              Menu Principal
-            </div>
-          )}
+      {/* Menu Navigation (2 Abas Essenciais) */}
+      <div className="flex-1 overflow-y-auto px-3 py-4">
+        {!isCollapsed && (
+          <div className="px-3 mb-2 text-[10px] font-bold text-brand-textMuted uppercase tracking-wider">
+            Navegação
+          </div>
+        )}
 
-          <nav className="space-y-1">
-            {/* Gerenciador Button (Highlighted in Neon Green if Active) */}
-            <button
-              onClick={() => setActiveTab('gerenciador')}
-              title={isCollapsed ? 'Gerenciador' : undefined}
-              className={`w-full flex items-center ${isCollapsed ? 'justify-center p-3' : 'gap-3 px-3 py-2.5'} rounded-lg text-sm font-semibold transition-all ${
-                activeTab === 'gerenciador'
-                  ? 'bg-brand-neon text-black font-bold shadow-md shadow-brand-neon/20'
-                  : 'text-zinc-300 hover:bg-zinc-800/60 hover:text-white'
-              }`}
-            >
-              <LayoutDashboard className="w-4 h-4 shrink-0" />
-              {!isCollapsed && <span>Gerenciador</span>}
-            </button>
+        <nav className="space-y-1">
+          {/* Torre de Controle */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('gerenciador')}
+            title={isCollapsed ? 'Torre de Controle' : undefined}
+            className={`w-full flex items-center ${
+              isCollapsed ? 'justify-center p-3' : 'gap-3 px-3 py-2.5'
+            } rounded-lg text-sm font-semibold transition-all cursor-pointer ${
+              activeTab === 'gerenciador'
+                ? 'bg-brand-neon text-black font-bold shadow-md shadow-brand-neon/20'
+                : 'text-zinc-300 hover:bg-zinc-800/60 hover:text-white'
+            }`}
+          >
+            <Activity className="w-4 h-4 shrink-0" />
+            {!isCollapsed && <span>Torre de Controle</span>}
+          </button>
 
-            {/* Gestão de Tarefas Button */}
-            <button
-              onClick={() => setActiveTab('tarefas')}
-              title={isCollapsed ? 'Gestão de Tarefas' : undefined}
-              className={`w-full flex items-center ${isCollapsed ? 'justify-center p-3' : 'gap-3 px-3 py-2.5'} rounded-lg text-sm font-semibold transition-all ${
-                activeTab === 'tarefas'
-                  ? 'bg-brand-neon text-black font-bold shadow-md shadow-brand-neon/20'
-                  : 'text-zinc-300 hover:bg-zinc-800/60 hover:text-white'
-              }`}
-            >
-              <CalendarCheck className="w-4 h-4 shrink-0" />
-              {!isCollapsed && <span>Gestão de Tarefas</span>}
-            </button>
-
-            {/* Financeiro & Abastecimentos Button */}
-            <button
-              onClick={() => setActiveTab('financeiro')}
-              title={isCollapsed ? 'Financeiro' : undefined}
-              className={`w-full flex items-center ${isCollapsed ? 'justify-center p-3' : 'gap-3 px-3 py-2.5'} rounded-lg text-sm font-semibold transition-all ${
-                activeTab === 'financeiro'
-                  ? 'bg-brand-neon text-black font-bold shadow-md shadow-brand-neon/20'
-                  : 'text-zinc-300 hover:bg-zinc-800/60 hover:text-white'
-              }`}
-            >
-              <Wallet className="w-4 h-4 shrink-0" />
-              {!isCollapsed && <span>Financeiro</span>}
-            </button>
-
-            {/* Integrações Meta Button */}
-            <button
-              onClick={() => setActiveTab('integracoes')}
-              title={isCollapsed ? 'Integrações Meta' : undefined}
-              className={`w-full flex items-center ${isCollapsed ? 'justify-center p-3' : 'gap-3 px-3 py-2.5'} rounded-lg text-sm font-medium transition-all ${
-                activeTab === 'integracoes'
-                  ? 'bg-brand-neon text-black font-bold shadow-md shadow-brand-neon/20'
-                  : 'text-zinc-300 hover:bg-zinc-800/60 hover:text-white'
-              }`}
-            >
-              <Link2 className="w-4 h-4 shrink-0" />
-              {!isCollapsed && <span>Integrações Meta</span>}
-            </button>
-          </nav>
-        </div>
+          {/* BMs & Clientes */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('integracoes')}
+            title={isCollapsed ? 'BMs & Clientes' : undefined}
+            className={`w-full flex items-center ${
+              isCollapsed ? 'justify-center p-3' : 'gap-3 px-3 py-2.5'
+            } rounded-lg text-sm font-semibold transition-all cursor-pointer ${
+              activeTab === 'integracoes'
+                ? 'bg-brand-neon text-black font-bold shadow-md shadow-brand-neon/20'
+                : 'text-zinc-300 hover:bg-zinc-800/60 hover:text-white'
+            }`}
+          >
+            <Building2 className="w-4 h-4 shrink-0" />
+            {!isCollapsed && <span>BMs & Clientes</span>}
+          </button>
+        </nav>
       </div>
 
-      {/* Footer Settings & Logout */}
-      <div className="p-3 border-t border-brand-border space-y-1">
-        <button 
-          title={isCollapsed ? 'Configurações' : undefined}
-          className={`w-full flex items-center ${isCollapsed ? 'justify-center p-3' : 'gap-3 px-3 py-2'} rounded-lg text-sm font-medium text-zinc-400 hover:text-white hover:bg-zinc-800/50 transition-colors`}
-        >
-          <Settings className="w-4 h-4 shrink-0" />
-          {!isCollapsed && <span>Configurações</span>}
-        </button>
-
-        {onLogout && (
+      {/* Footer Logout */}
+      {onLogout && (
+        <div className="p-3 border-t border-brand-border">
           <button
+            type="button"
             onClick={onLogout}
             title={isCollapsed ? 'Sair da Conta' : undefined}
-            className={`w-full flex items-center ${isCollapsed ? 'justify-center p-3' : 'gap-3 px-3 py-2'} rounded-lg text-sm font-semibold text-red-400 hover:text-red-300 hover:bg-red-500/10 transition-colors`}
+            className={`w-full flex items-center ${
+              isCollapsed ? 'justify-center p-3' : 'gap-3 px-3 py-2'
+            } rounded-lg text-sm font-semibold text-red-400 hover:text-red-300 hover:bg-red-500/10 transition-colors cursor-pointer`}
           >
             <LogOut className="w-4 h-4 shrink-0" />
-            {!isCollapsed && <span>Sair da Conta</span>}
+            {!isCollapsed && <span>Sair</span>}
           </button>
-        )}
-      </div>
+        </div>
+      )}
     </aside>
   );
 });

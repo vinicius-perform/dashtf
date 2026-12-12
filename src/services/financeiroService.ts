@@ -111,6 +111,20 @@ export function setPrepayOverride(accountId: string, isPrepay: boolean): void {
 }
 
 /**
+ * Remove o override manual de pagamento para voltar à detecção automática da Meta API
+ */
+export function clearPrepayOverride(accountId: string): void {
+  try {
+    const overrides = getPrepayOverrides();
+    const cleanId = (accountId || '').replace(/\D/g, '');
+    if (cleanId && overrides[cleanId] !== undefined) {
+      delete overrides[cleanId];
+      localStorage.setItem(PREPAY_OVERRIDES_KEY, JSON.stringify(overrides));
+    }
+  } catch {}
+}
+
+/**
  * Verifica se uma conta Meta é considerada pré-paga, priorizando:
  * 1. Override manual definido pelo usuário no painel Financeiro
  * 2. Existência de configuração ativa em financeiroAccounts

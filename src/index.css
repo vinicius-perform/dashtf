@@ -4,8 +4,8 @@
 
 @layer base {
   html, body {
-    background-color: #0B0B0D;
-    color: #FFFFFF;
+    background-color: #FFFFFF;
+    color: #18181B;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
@@ -14,23 +14,23 @@
   }
 }
 
-/* Custom Dark Scrollbar */
+/* Custom Clean Scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #0B0B0D;
+  background: #F4F4F5;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #27272A;
+  background: #D4D4D8;
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #3F3F46;
+  background: #A1A1AA;
 }
 
 /* Glow & Sharp Border Utilities */

@@ -1,8 +1,83 @@
+export interface MetaFundingSourceDetails {
+  id?: string;
+  display_string?: string;
+  type?: number;
+}
+
+export type DetectedPaymentMethod = 'PREPAY' | 'POSTPAY' | 'UNKNOWN';
+export type PaymentModeOverride = 'auto' | 'prepay' | 'postpay';
+export type HealthLevel = 'CRITICO' | 'ATENCAO' | 'SAUDAVEL';
+
+export interface HealthAlertReason {
+  code:
+    | 'ACCOUNT_DISABLED'
+    | 'PAYMENT_UNSETTLED'
+    | 'ACCOUNT_INACTIVE'
+    | 'ZERO_SPEND_TODAY'
+    | 'PREPAY_CRITICAL'
+    | 'PREPAY_LOW'
+    | 'CPL_ABOVE_TARGET'
+    | 'CPS_ABOVE_TARGET'
+    | 'SYNC_ERROR';
+  level: 'CRITICO' | 'ATENCAO';
+  label: string;
+  detail?: string;
+}
+
+export interface ClientHealthConfig {
+  account_id: string;
+  display_name?: string;
+  bm_id?: string;
+  bm_name?: string;
+  manager_name?: string | null;
+  goals_project_name?: string | null;
+  goals_synced_at?: string | null;
+  payment_mode: PaymentModeOverride;
+  meta_cpl: number | null;
+  meta_cps: number | null;
+  alert_days_threshold: number;
+  claude_project_url: string | null;
+  updated_at?: string;
+}
+
+export interface GoalsAccountAssignment {
+  account_id?: string;
+  client_name: string;
+  manager_name: string;
+  bm_name?: string;
+  ad_account_name?: string;
+  meta_cpl?: number | null;
+}
+
+export interface GoalsSyncRun {
+  id?: string;
+  status: 'SUCCESS' | 'PARTIAL' | 'ERROR';
+  source: 'goals_agent' | 'manual_import';
+  total_projects: number;
+  matched_accounts: number;
+  unmatched_projects: string[];
+  managers_summary: Record<string, number>;
+  schedule_label: string;
+  notes?: string | null;
+  synced_at: string;
+}
+
+export interface BmConnection {
+  id: string;
+  bm_id: string;
+  bm_name: string;
+  access_token?: string;
+  is_active: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface MetaAdAccount {
   id: string; // e.g. "1115861513053539" (normalized without act_)
   raw_id: string; // e.g. "act_1115861513053539"
   name: string;
   account_status: number;
+  disable_reason?: number;
   currency: string;
   timezone_name: string;
   business_id?: string;
@@ -12,6 +87,11 @@ export interface MetaAdAccount {
   spend_cap?: number | string;
   is_prepay_account?: boolean;
   min_daily_budget?: number;
+  funding_source_details?: MetaFundingSourceDetails;
+  detected_payment_method?: DetectedPaymentMethod;
+  payment_label?: string;
+  meta_available_balance?: number | null;
+  token_source_bm_id?: string;
 }
 
 export interface MetaAccountCarteiraItem {
@@ -19,29 +99,54 @@ export interface MetaAccountCarteiraItem {
   raw_id: string;
   name: string;
   account_status: number;
+  disable_reason?: number;
   currency: string;
   timezone_name: string;
   business_id?: string;
   business_name?: string;
+  manager_name?: string | null;
   is_prepay_account: boolean;
+  funding_source_details?: MetaFundingSourceDetails;
+  detected_payment_method?: DetectedPaymentMethod;
+  payment_mode?: PaymentModeOverride;
+  payment_label?: string;
+  meta_available_balance?: number | null;
+  balance_source?: 'meta_display' | 'meta_spend_cap' | 'financeiro' | 'unavailable';
   balance: number; // Saldo em Reais
   amount_spent: number;
   spend_cap?: number;
   daily_budget: number; // R$/dia de campanhas ativas ou ritmo médio
-  spend: number; // Gasto no período
+  spend: number; // Gasto total da conta no período
+  conversion_spend?: number; // Gasto apenas em campanhas de conversão (leads/mensagens/vendas)
+  conversion_campaigns_count?: number; // Quantidade de campanhas de conversão com veiculação no período
+  profile_traffic_spend?: number; // Gasto em campanhas de visita ao perfil / tráfego / alcance
+  spend_today?: number; // Gasto especificamente hoje (para detectar conta parada)
+  avg_daily_spend_7d?: number; // Ritmo médio diário real dos últimos 7 dias
+  active_campaigns_count?: number; // Total de campanhas ativas na conta
   conversas: number; // Conversas por mensagem
   profile_visits: number; // Visitas ao perfil
   leads?: number; // Leads gerados
+  followers_gained?: number; // Novos seguidores no período (campanhas de perfil/seguidores ou total da conta)
+  followers_total_all?: number; // Total de seguidores em todas as campanhas da conta
+  followers_from_profile_campaigns?: boolean; // true quando há campanha dedicada de perfil/seguidores
+  cps?: number | null; // Custo por seguidor
+  meta_cps?: number | null; // Meta de CPS (padrão base R$ 5,00)
   resultsType: 'leads' | 'conversas' | 'visitas' | 'nenhum';
   resultsCount: number;
   cpl: number | null; // Custo por resultado (CPL atual)
   meta_cpl: number | null; // Meta de CPL salva no Supabase
   remaining_days: number | null; // Saldo / Ritmo diário
+  alert_days_threshold?: number; // Limiar configurável por cliente (default: 3 dias)
   status_meta_percent: number | null; // ((cpl - meta_cpl) / meta_cpl) * 100
   excesso_pago: number | null; // Excedente total pago além da meta
   total_abastecido_liquido?: number; // Total abastecido líquido pago (descontado imposto)
   total_abastecido_bruto?: number; // Total abastecido bruto pago
   imposto_abastecido?: number; // Total de imposto retido nas recargas pagas
+  claude_project_url?: string | null; // Atalho 1-clique para o Projeto/Chat no Claude
+  health_level?: HealthLevel;
+  health_score?: number;
+  health_reasons?: HealthAlertReason[];
+  sync_error?: string | null;
 }
 
 export interface FilterTag {
@@ -206,6 +311,19 @@ export interface GerenciadorSummary {
   totalCampaigns?: number;
 }
 
+export interface MetaSyncDiagnostics {
+  tokenOwnerId?: string;
+  tokenOwnerName?: string;
+  isFallbackSystemToken: boolean;
+  grantedPermissions: string[];
+  directAccountsCount: number;
+  businessesCount: number;
+  bmAccountsCount: number;
+  totalAccountsCount: number;
+  warnings: string[];
+  syncedAt: string;
+}
+
 export interface MetaConfig {
   isConnected: boolean;
   accessToken: string;
@@ -217,4 +335,10 @@ export interface MetaConfig {
   businessManagerId?: string;
   businessManagerName?: string;
   lastValidationAt: string;
+  tokenSource?: 'facebook_oauth' | 'manual_token' | 'system_user';
+  tokenExpiresAt?: string | null;
+  fbUserId?: string | null;
+  fbUserName?: string | null;
+  fbAvatarUrl?: string | null;
+  grantedPermissions?: string[];
 }

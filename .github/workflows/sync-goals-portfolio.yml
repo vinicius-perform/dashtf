@@ -1,0 +1,51 @@
+name: Sincronização Goals → DashTF (Nuvem 24/7)
+
+on:
+  schedule:
+    # Domingo 23:59 BRT (America/Sao_Paulo = UTC-3) -> Segunda 02:59 UTC
+    # Quarta  23:59 BRT (America/Sao_Paulo = UTC-3) -> Quinta  02:59 UTC
+    - cron: '59 2 * * 1,4'
+  workflow_dispatch:
+    inputs:
+      skip_cpl:
+        description: 'Pular extração de Meta CPL (mais rápido)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+concurrency:
+  group: goals-sync-dashtf
+  cancel-in-progress: false
+
+jobs:
+  sync-goals:
+    name: Ler Goals e Atualizar DashTF
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Instalar Playwright + Chromium
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+
+      - name: Executar Robô Sincronizador do Goals
+        env:
+          GOALS_URL: https://goals.dottech.ai
+          GOALS_EMAIL: ${{ secrets.GOALS_EMAIL }}
+          GOALS_PASSWORD: ${{ secrets.GOALS_PASSWORD }}
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          SKIP_CPL: ${{ github.event.inputs.skip_cpl || 'false' }}
+        run: node scripts/cloud-goals-sync.mjs

@@ -1,10 +1,8 @@
 import React from 'react';
-import { 
-  ChevronDown, 
-  RefreshCw 
-} from 'lucide-react';
+import { RefreshCw, AlertTriangle } from 'lucide-react';
 import { DateRangePicker, DateRange } from './DateRangePicker';
 import { MetaAdAccount, MetaConfig } from '../types/meta';
+import { getTokenExpirationInfo } from '../services/metaOAuthService';
 
 interface HeaderProps {
   activeTab: string;
@@ -16,11 +14,13 @@ interface HeaderProps {
   setDateRange: (range: DateRange) => void;
   onRefresh: () => void;
   isLoading: boolean;
+  syncProgress?: { done: number; total: number } | null;
   searchQuery: string;
   setSearchQuery: (q: string) => void;
   onOpenDebug: () => void;
   lastUpdatedTime?: string;
   session?: any;
+  onNavigateIntegrations?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -28,27 +28,26 @@ export const Header: React.FC<HeaderProps> = ({
   metaConfig,
   accounts,
   selectedAccountId,
-  setSelectedAccountId,
   dateRange,
   setDateRange,
   onRefresh,
   isLoading,
-  searchQuery,
-  setSearchQuery,
-  onOpenDebug,
+  syncProgress,
   lastUpdatedTime,
-  session
+  session,
+  onNavigateIntegrations
 }) => {
   const displayTimestamp = lastUpdatedTime || new Date().toLocaleString('pt-BR');
+  const activeTimezone =
+    accounts.find(a => a.id === selectedAccountId)?.timezone_name || 'America/Sao_Paulo';
+  const tokenExp = getTokenExpirationInfo(metaConfig.tokenExpiresAt, metaConfig.tokenSource);
 
   const user = session?.user;
   const userEmail: string = user?.email || '';
-  const userName: string = user?.user_metadata?.name || user?.name || (userEmail ? userEmail.split('@')[0] : 'Usuário');
-  
-  // Format username (e.g. antonio.neto, viniciusmarinhods)
-  const displayUsername = userEmail ? userEmail.split('@')[0] : (userName.toLowerCase().replace(/\s+/g, ''));
-  
-  // Format initials (e.g. AN for Antonio Neto, VM for Vinicius Marinho)
+  const userName: string =
+    user?.user_metadata?.name || user?.name || (userEmail ? userEmail.split('@')[0] : 'Usuário');
+  const displayUsername = userEmail ? userEmail.split('@')[0] : userName.toLowerCase().replace(/\s+/g, '');
+
   const userInitials = (() => {
     if (user?.user_metadata?.name || user?.name) {
       const parts = (user.user_metadata?.name || user.name).trim().split(/\s+/);
@@ -74,63 +73,78 @@ export const Header: React.FC<HeaderProps> = ({
   const roleSubtitle = isSuper ? 'Supervisor' : isAdmin ? 'Administrador' : 'Gestor de Tráfego';
 
   return (
-    <header className="bg-brand-sidebar border-b border-brand-border px-6 py-4 space-y-4">
+    <header className="bg-white border-b border-zinc-200/90 px-6 py-4 space-y-3.5 sticky top-0 z-30">
       {/* Top Utility Bar */}
       <div className="flex items-center justify-between gap-4">
-        {/* Title & Subtitle */}
         <div>
-          <h1 className="text-2xl font-bold text-white tracking-tight flex items-center gap-3">
-            {activeTab === 'gerenciador' && 'Visão Geral'}
-            {activeTab === 'tarefas' && 'Gestão de Tarefas'}
-            {activeTab === 'financeiro' && 'Financeiro & Abastecimentos'}
-            {activeTab === 'integracoes' && 'Integrações Meta'}
+          <h1 className="text-xl font-extrabold text-zinc-900 tracking-tight flex items-center gap-3">
+            {activeTab === 'gerenciador' && 'Torre de Controle'}
+            {activeTab === 'integracoes' && 'BMs & Clientes'}
           </h1>
-          <p className="text-xs text-brand-textMuted mt-0.5">
+          <p className="text-xs text-zinc-500 mt-0.5">
             {activeTab === 'gerenciador'
-              ? `Acompanhe suas métricas principais em um só lugar • Última atualização: ${displayTimestamp}`
-              : activeTab === 'tarefas'
-              ? 'Cronograma de check-ins da semana e encaminhamentos operacionais da equipe'
-              : activeTab === 'financeiro'
-              ? 'Controle de saldo, recargas e fluxo orçamentário'
-              : 'Conecte sua conta de anúncios do Facebook Ads e sincronize dados reais da sua operação'}
+              ? `Saúde das contas em tempo real • Última atualização: ${displayTimestamp}`
+              : 'Conecte seu Facebook, selecione as contas monitoradas e configure links do Claude'}
           </p>
         </div>
 
-        {/* Right Action Icons & User Profile */}
-        <div className="flex items-center gap-4">
-          {/* Dynamic User Profile */}
+        {/* Right Area: Aviso discreto de expiração do token + Perfil */}
+        <div className="flex items-center gap-3">
+          {(tokenExp.status === 'EXPIRING_SOON' || tokenExp.status === 'EXPIRED') && (
+            <button
+              type="button"
+              onClick={onNavigateIntegrations}
+              className={`hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
+                tokenExp.status === 'EXPIRED'
+                  ? 'bg-red-50 border-red-200 text-red-700 hover:bg-red-100'
+                  : 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
+              }`}
+              title="Clique para reconectar sua conta do Facebook em 1 clique"
+            >
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span>{tokenExp.label} • Reconectar</span>
+            </button>
+          )}
+
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-full bg-gradient-to-tr from-brand-neon to-emerald-400 text-black font-black flex items-center justify-center text-xs shadow-md">
+            <div className="w-8 h-8 rounded-full bg-zinc-900 text-brand-neon font-black flex items-center justify-center text-xs shadow-sm">
               {userInitials}
             </div>
-            <div className="flex flex-col text-left">
-              <span className="text-xs font-bold text-white">
-                {displayUsername}
-              </span>
-              <span className="text-[10px] text-zinc-400">{roleSubtitle}</span>
+            <div className="hidden sm:flex flex-col text-left">
+              <span className="text-xs font-bold text-zinc-900">{displayUsername}</span>
+              <span className="text-[10px] text-zinc-500">{roleSubtitle}</span>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Filter Control Bar */}
+      {/* Global Period & Force Refresh Bar */}
       {activeTab === 'gerenciador' && (
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
           <div className="flex flex-wrap items-center gap-2">
-            {/* Interactive Date Range Picker */}
-            <DateRangePicker 
-              value={dateRange} 
-              onChange={setDateRange} 
-              timezone={accounts.find(a => a.id === selectedAccountId)?.timezone_name || 'America/Sao_Paulo'}
+            {/* Seletor completo com calendário personalizado (padrão Meta Ads) */}
+            <DateRangePicker
+              value={dateRange}
+              onChange={setDateRange}
+              timezone={activeTimezone}
             />
 
-            {/* Neon Green Filtrar Button */}
-            <button 
+            {/* Botão de Atualização Manual Forçada (limpa cache TTL) */}
+            <button
+              type="button"
               onClick={onRefresh}
-              className="flex items-center gap-2 bg-brand-neon text-black font-bold text-xs px-4 py-1.5 rounded-lg hover:bg-brand-neonHover transition-all shadow-md shadow-brand-neon/20 cursor-pointer"
+              disabled={isLoading}
+              className="flex items-center gap-2 bg-brand-neon text-zinc-950 font-extrabold text-xs px-3.5 py-1.5 rounded-lg hover:bg-brand-neonHover transition-all shadow-sm border border-lime-400/60 disabled:opacity-60 cursor-pointer"
+              title="Limpa o cache e sincroniza todas as contas agora na Meta API"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-              <span>Filtrar</span>
+              <span>
+                {isLoading && syncProgress && syncProgress.total > 0
+                  ? `Sincronizando ${syncProgress.done}/${syncProgress.total}...`
+                  : isLoading
+                  ? 'Atualizando...'
+                  : 'Atualizar'}
+              </span>
             </button>
           </div>
         </div>
@@ -138,10 +152,3 @@ export const Header: React.FC<HeaderProps> = ({
     </header>
   );
 };
-
-const FilterPill: React.FC<{ label: string }> = ({ label }) => (
-  <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-brand-card border border-brand-border text-xs text-zinc-300 cursor-pointer hover:border-zinc-700 transition-colors">
-    <span>{label}</span>
-    <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
-  </div>
-);

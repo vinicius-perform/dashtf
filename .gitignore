@@ -33,3 +33,7 @@ node_modules/
 *.sw?
 .DS_Store
 Thumbs.db
+
+# Goals Sync temporary files
+.tmp-goals-sync/
+goals-sync-latest.json

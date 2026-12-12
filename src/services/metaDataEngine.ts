@@ -8,12 +8,391 @@ import {
   MetaAd, 
   GerenciadorSummary,
   DataLineage,
-  DeliveryStatusInfo
+  DeliveryStatusInfo,
+  MetaFundingSourceDetails,
+  DetectedPaymentMethod,
+  BmConnection,
+  MetaSyncDiagnostics
 } from '../types/meta';
 
 export const ADMIN_META_TOKEN = 'EAAUCHCxqlm4BSXktFRiKzq7w1aa9ZC8iZApYGfhQNAdvWAdI48pJ7NWdN9xHHb9C38XuKd6qZBEN74fjlZBqRJE3vd7VPGtUXSMAAoLfVaT3R6DiehWmRuZCRcjefmDslZBfWOZB9uuMrHxWHqe99dMWsIn1zRVOLlAx8mJ6B2YUfoSsCfNL85EpZBZBMLWZBqrwZDZD';
 export const GRAPH_API_BASE = 'https://graph.facebook.com/v19.0';
 export const DEFAULT_API_VERSION = 'v19.0';
+
+const AD_ACCOUNT_CORE_FIELDS =
+  'id,name,account_id,account_status,disable_reason,currency,timezone_name,balance,amount_spent,spend_cap,is_prepay_account,min_daily_budget,funding_source_details{id,display_string,type}';
+const AD_ACCOUNT_LEGACY_FIELDS =
+  'id,name,account_id,account_status,currency,timezone_name,balance,amount_spent,spend_cap,is_prepay_account,min_daily_budget';
+const AD_ACCOUNT_MINIMAL_FIELDS =
+  'id,name,account_id,account_status,currency,timezone_name,is_prepay_account';
+const AD_ACCOUNT_WITH_BUSINESS_FIELDS = `${AD_ACCOUNT_CORE_FIELDS},business{id,name}`;
+const AD_ACCOUNT_LEGACY_WITH_BUSINESS_FIELDS = `${AD_ACCOUNT_LEGACY_FIELDS},business{id,name}`;
+
+/**
+ * Extrai saldo disponível numérico de funding_source_details.display_string
+ * (ex.: "Valor disponível (R$ 1.234,56)", "Available balance (R$450.00)", "Saldo: R$ 890,50").
+ * Retorna null se a string não indicar saldo pré-pago disponível (evita capturar finais de cartão).
+ */
+export function parseAvailableBalanceFromDisplayString(
+  displayString?: string | null,
+  allowWithoutBalanceHint = false
+): number | null {
+  if (!displayString || typeof displayString !== 'string') return null;
+  // Normaliza espaço não quebrável (\u00A0) usado pela Meta em "R$424,85\u00A0BRL"
+  const text = displayString.replace(/\u00A0/g, ' ').trim();
+  if (!text) return null;
+
+  const hasBalanceHint =
+    /dispon[ií]vel|available|saldo|balance|fundos|prepaid|pr[ée]-pago|restante|pix|boleto|payu|pagseguro|mercado pago/i.test(
+      text
+    );
+  if (!allowWithoutBalanceHint && !hasBalanceHint) return null;
+
+  // Prioriza valores precedidos por símbolo monetário ou dentro de parênteses
+  const match =
+    text.match(/(?:R\$|US\$|\$|BRL|USD)\s*([\d.,]+)/i) ||
+    text.match(/\(\s*(?:R\$|US\$|\$)?\s*([\d.,]+)\s*(?:BRL|USD)?\s*\)/i);
+
+  if (!match || !match[1]) return null;
+  const rawNum = match[1].trim();
+
+  // Converte formatos BR (1.234,56) e US (1,234.56)
+  let normalized = rawNum;
+  const lastComma = rawNum.lastIndexOf(',');
+  const lastDot = rawNum.lastIndexOf('.');
+
+  if (lastComma > -1 && lastDot > -1) {
+    if (lastComma > lastDot) {
+      // BR: 1.234,56
+      normalized = rawNum.replace(/\./g, '').replace(',', '.');
+    } else {
+      // US: 1,234.56
+      normalized = rawNum.replace(/,/g, '');
+    }
+  } else if (lastComma > -1) {
+    const decimals = rawNum.length - lastComma - 1;
+    normalized = decimals === 1 || decimals === 2 ? rawNum.replace(',', '.') : rawNum.replace(/,/g, '');
+  } else if (lastDot > -1) {
+    const decimals = rawNum.length - lastDot - 1;
+    normalized = decimals === 1 || decimals === 2 ? rawNum : rawNum.replace(/\./g, '');
+  }
+
+  const parsed = parseFloat(normalized);
+  return !isNaN(parsed) && parsed >= 0 ? parseFloat(parsed.toFixed(2)) : null;
+}
+
+/**
+ * Detecta automaticamente a forma de pagamento da conta na Meta Graph API:
+ * Pós-pago (Cartão de Crédito / PayPal / Fatura) vs. Pré-pago (PIX / Boleto / Fundos Pré-pagos).
+ *
+ * Referência oficial de `funding_source_details.type` na Meta Marketing API:
+ * - 1: CREDIT_CARD (Pós-pago)
+ * - 4: FACEBOOK_EXTENDED_CREDIT / Linha de crédito (Pós-pago)
+ * - 6: INVOICE / Fatura (Pós-pago)
+ * - 12: PAYPAL_TOKEN (Pós-pago)
+ * - 13: PAYPAL_BILLING_AGREEMENT (Pós-pago)
+ * - 15: EXTERNAL_DEPOSIT (Pré-pago)
+ * - 17: DIRECT_DEBIT (Pós-pago)
+ * - 20: STORED_BALANCE / Fundos pré-pagos / PIX / Boleto (Pré-pago)
+ */
+export function detectPaymentMethod(rawAccount: {
+  is_prepay_account?: boolean | null;
+  funding_source_details?: MetaFundingSourceDetails | null;
+}): {
+  detected_payment_method: DetectedPaymentMethod;
+  is_prepay_account: boolean;
+  payment_label: string;
+  meta_available_balance: number | null;
+} {
+  const details = rawAccount?.funding_source_details || undefined;
+  const display = (details?.display_string || '').replace(/\u00A0/g, ' ').trim();
+  const type = typeof details?.type === 'number' ? details.type : undefined;
+
+  const hasPrepayKeywords =
+    /pr[ée]-pago|prepay|prepaid|boleto|pix|saldo|valor dispon[ií]vel|available balance|manual|fundos|payu|pagseguro|mercado pago/i.test(
+      display
+    );
+  const hasCardKeywords =
+    /visa|mastercard|master\s*card|amex|american express|elo|hipercard|discover|diners|cart[ãa]o|card|cr[ée]dito|credit|paypal|fatura|invoice|credit line|linha de cr[ée]dito|d[ée]bito autom[áa]tico/i.test(
+      display
+    );
+
+  // 1. Pré-pago explícito pela fonte de pagamento ativa (type 20 = Stored Balance, 15 = Depósito, ou string pré-paga sem cartão)
+  if (type === 20 || type === 15 || (hasPrepayKeywords && !hasCardKeywords)) {
+    const metaAvailableBalance = parseAvailableBalanceFromDisplayString(
+      display,
+      type === 20 || type === 15
+    );
+    let label = 'Pré-pago (PIX / Boleto)';
+    if (/pix/i.test(display) && /boleto/i.test(display)) {
+      label = 'Pré-pago (PIX / Boleto)';
+    } else if (/pix/i.test(display)) {
+      label = 'Pré-pago (PIX)';
+    } else if (/boleto/i.test(display)) {
+      label = 'Pré-pago (Boleto)';
+    } else if (/saldo|dispon[ií]vel|available balance|fundos/i.test(display) || type === 20) {
+      label = 'Pré-pago (Saldo)';
+    }
+
+    return {
+      detected_payment_method: 'PREPAY',
+      is_prepay_account: true,
+      payment_label: label,
+      meta_available_balance: metaAvailableBalance
+    };
+  }
+
+  // 2. Pós-pago / Cartão / PayPal / Linha de Crédito / Fatura / Débito direto
+  // Tem prioridade sobre a flag legada `is_prepay_account` quando a fonte ativa na Meta é explicitamente cartão/fatura!
+  if (
+    type === 1 ||
+    type === 4 ||
+    type === 6 ||
+    type === 12 ||
+    type === 13 ||
+    type === 17 ||
+    hasCardKeywords
+  ) {
+    let label = 'Pós-pago (Cartão)';
+    if (/paypal/i.test(display) || type === 12 || type === 13) {
+      label = 'Pós-pago (PayPal)';
+    } else if (
+      /linha de cr[ée]dito|credit line|fatura|invoice/i.test(display) ||
+      type === 4 ||
+      type === 6
+    ) {
+      label = 'Pós-pago (Fatura)';
+    } else if (type === 17 || /d[ée]bito autom[áa]tico|direct debit/i.test(display)) {
+      label = 'Pós-pago (Débito)';
+    } else {
+      const brandMatch = display.match(/(Visa|Mastercard|Master\s*Card|Amex|American Express|Elo|Hipercard)/i);
+      const last4Match = display.match(/(\d{4})\b/);
+      if (brandMatch && last4Match) {
+        label = `Cartão ${brandMatch[1]} ••${last4Match[1]}`;
+      } else if (brandMatch) {
+        label = `Cartão ${brandMatch[1]}`;
+      } else if (last4Match) {
+        label = `Cartão ••${last4Match[1]}`;
+      }
+    }
+
+    return {
+      detected_payment_method: 'POSTPAY',
+      is_prepay_account: false,
+      payment_label: label,
+      meta_available_balance: null
+    };
+  }
+
+  // 3. Fallback quando a BM não retornou funding_source_details: usa a flag booleana da Meta
+  if (rawAccount?.is_prepay_account === true) {
+    return {
+      detected_payment_method: 'PREPAY',
+      is_prepay_account: true,
+      payment_label: 'Pré-pago (PIX / Boleto)',
+      meta_available_balance: null
+    };
+  }
+
+  if (rawAccount?.is_prepay_account === false) {
+    return {
+      detected_payment_method: 'POSTPAY',
+      is_prepay_account: false,
+      payment_label: 'Pós-pago (Cartão)',
+      meta_available_balance: null
+    };
+  }
+
+  return {
+    detected_payment_method: 'UNKNOWN',
+    is_prepay_account: false,
+    payment_label: 'Não identificado',
+    meta_available_balance: null
+  };
+}
+
+/**
+ * Traduz account_status e disable_reason da Meta Graph API para rótulo legível e severidade.
+ */
+export function getAccountStatusInfo(
+  accountStatus?: number,
+  disableReason?: number
+): { label: string; severity: 'OK' | 'ATENCAO' | 'CRITICO'; disableReasonLabel?: string } {
+  const disableReasonMap: Record<number, string> = {
+    1: 'Violação de políticas da Meta',
+    2: 'Restrição de segurança / IP',
+    3: 'Pagamento recusado / risco financeiro',
+    4: 'Conta em revisão / carência',
+    5: 'Conta encerrada por inatividade',
+    6: 'Revisão comercial pendente',
+    7: 'Limite de segurança atingido',
+    8: 'Conta pessoal restrita'
+  };
+
+  const disableReasonLabel =
+    disableReason && disableReason > 0 ? disableReasonMap[disableReason] || `Motivo #${disableReason}` : undefined;
+
+  switch (accountStatus) {
+    case 1:
+      return { label: 'Ativa', severity: 'OK', disableReasonLabel };
+    case 2:
+      return { label: 'Desativada', severity: 'CRITICO', disableReasonLabel };
+    case 3:
+      return { label: 'Pagamento pendente', severity: 'CRITICO', disableReasonLabel };
+    case 7:
+      return { label: 'Em revisão de risco', severity: 'ATENCAO', disableReasonLabel };
+    case 8:
+      return { label: 'Liquidação pendente', severity: 'ATENCAO', disableReasonLabel };
+    case 9:
+      return { label: 'Em carência', severity: 'ATENCAO', disableReasonLabel };
+    case 100:
+      return { label: 'Encerramento pendente', severity: 'CRITICO', disableReasonLabel };
+    case 101:
+      return { label: 'Encerrada', severity: 'CRITICO', disableReasonLabel };
+    case 201:
+      return { label: 'Ativa (restrita)', severity: 'ATENCAO', disableReasonLabel };
+    case 202:
+      return { label: 'Desativada temporariamente', severity: 'CRITICO', disableReasonLabel };
+    default:
+      return { label: accountStatus ? `Status ${accountStatus}` : 'Desconhecido', severity: 'ATENCAO', disableReasonLabel };
+  }
+}
+
+function mapRawMetaAdAccount(
+  acc: any,
+  overrides?: { business_id?: string; business_name?: string; token_source_bm_id?: string }
+): MetaAdAccount {
+  const normId = normalizeAccountId(acc.id || acc.account_id || '');
+  const payment = detectPaymentMethod(acc);
+  const businessId = overrides?.business_id || acc.business?.id;
+  const businessName = overrides?.business_name || acc.business?.name;
+
+  return {
+    id: normId,
+    raw_id: toActAccountId(normId),
+    name: acc.name || `Conta ${normId}`,
+    account_status: acc.account_status ?? 1,
+    disable_reason: typeof acc.disable_reason === 'number' ? acc.disable_reason : undefined,
+    currency: acc.currency || 'BRL',
+    timezone_name: acc.timezone_name || 'America/Sao_Paulo',
+    business_id: businessId,
+    business_name: businessName,
+    balance: acc.balance !== undefined ? parseFloat(acc.balance) / 100 : 0,
+    amount_spent: acc.amount_spent !== undefined ? parseFloat(acc.amount_spent) / 100 : 0,
+    spend_cap: acc.spend_cap !== undefined ? parseFloat(acc.spend_cap) / 100 : 0,
+    is_prepay_account: payment.is_prepay_account,
+    min_daily_budget: acc.min_daily_budget !== undefined ? parseFloat(acc.min_daily_budget) / 100 : 0,
+    funding_source_details: acc.funding_source_details || undefined,
+    detected_payment_method: payment.detected_payment_method,
+    payment_label: payment.payment_label,
+    meta_available_balance: payment.meta_available_balance,
+    token_source_bm_id: overrides?.token_source_bm_id
+  };
+}
+
+function formatMetaApiError(err: any): string {
+  const metaErr = err?.response?.data?.error;
+  if (metaErr?.message) {
+    const codePart = metaErr.code ? ` (código ${metaErr.code})` : '';
+    return `${metaErr.message}${codePart}`;
+  }
+  if (err?.code === 'ECONNABORTED') {
+    return 'Tempo limite excedido ao consultar a Meta Graph API.';
+  }
+  return err?.message || 'Erro desconhecido na Meta Graph API.';
+}
+
+async function fetchAccountListWithFallback(
+  url: string,
+  token: string,
+  withBusinessField = false
+): Promise<any[]> {
+  const tiers: Array<{ fields: string; limit: number; label: string }> = withBusinessField
+    ? [
+        { fields: AD_ACCOUNT_WITH_BUSINESS_FIELDS, limit: 50, label: 'full+business' },
+        { fields: AD_ACCOUNT_LEGACY_WITH_BUSINESS_FIELDS, limit: 50, label: 'legacy+business' },
+        { fields: AD_ACCOUNT_CORE_FIELDS, limit: 50, label: 'full-no-business' },
+        { fields: AD_ACCOUNT_MINIMAL_FIELDS, limit: 25, label: 'minimal' }
+      ]
+    : [
+        { fields: AD_ACCOUNT_CORE_FIELDS, limit: 50, label: 'full' },
+        { fields: AD_ACCOUNT_LEGACY_FIELDS, limit: 50, label: 'legacy' },
+        { fields: AD_ACCOUNT_MINIMAL_FIELDS, limit: 25, label: 'minimal' }
+      ];
+
+  let lastErr: any = null;
+
+  for (let i = 0; i < tiers.length; i++) {
+    const tier = tiers[i];
+    try {
+      return await fetchAllPages(url, {
+        access_token: token,
+        fields: tier.fields,
+        limit: tier.limit
+      });
+    } catch (err: any) {
+      lastErr = err;
+      const code = err?.response?.data?.error?.code;
+      // Token inválido/expirado: não adianta tentar tiers mais leves
+      if (code === 190) {
+        throw err;
+      }
+      if (i < tiers.length - 1) {
+        console.warn(
+          `Fallback [${tier.label} -> ${tiers[i + 1].label}] em ${url}:`,
+          formatMetaApiError(err)
+        );
+      }
+    }
+  }
+
+  throw lastErr;
+}
+
+export async function inspectMetaToken(token: string): Promise<{
+  id?: string;
+  name?: string;
+  grantedPermissions: string[];
+  error?: string;
+}> {
+  const cleanToken = (token || '').trim();
+  if (cleanToken.length < 10) {
+    return { grantedPermissions: [], error: 'Token ausente.' };
+  }
+
+  const [meRes, permRes] = await Promise.allSettled([
+    axios.get(`${GRAPH_API_BASE}/me`, {
+      params: { access_token: cleanToken, fields: 'id,name' },
+      timeout: 10000
+    }),
+    axios.get(`${GRAPH_API_BASE}/me/permissions`, {
+      params: { access_token: cleanToken },
+      timeout: 10000
+    })
+  ]);
+
+  let id: string | undefined;
+  let name: string | undefined;
+  let error: string | undefined;
+  const grantedPermissions: string[] = [];
+
+  if (meRes.status === 'fulfilled' && meRes.value?.data?.id) {
+    id = String(meRes.value.data.id);
+    name = meRes.value.data.name ? String(meRes.value.data.name) : undefined;
+  } else if (meRes.status === 'rejected') {
+    error = formatMetaApiError(meRes.reason);
+  }
+
+  if (permRes.status === 'fulfilled' && Array.isArray(permRes.value?.data?.data)) {
+    permRes.value.data.data.forEach((p: any) => {
+      if (p?.status === 'granted' && p?.permission) {
+        grantedPermissions.push(String(p.permission));
+      }
+    });
+  }
+
+  return { id, name, grantedPermissions, error };
+}
 
 // ID Normalization Helpers
 export function normalizeAccountId(id: string): string {
@@ -112,64 +491,56 @@ export async function fetchBusinessManagers(token: string): Promise<Array<{ id: 
 }
 
 // On-Demand Discovery: Fetch Ad Accounts for a Specific Selected Business Manager ONLY
-export async function fetchAdAccountsForBM(token: string, bmId: string): Promise<MetaAdAccount[]> {
+export async function fetchAdAccountsForBM(
+  token: string,
+  bmId: string,
+  bmName?: string,
+  tokenSourceBmId?: string
+): Promise<MetaAdAccount[]> {
   if (!token || token.trim().length < 10 || !bmId) return [];
   const cleanToken = token.trim();
   const accountMap = new Map<string, MetaAdAccount>();
 
+  const upsertMapped = (raw: any) => {
+    const mapped = mapRawMetaAdAccount(raw, {
+      business_id: bmId,
+      business_name: bmName,
+      token_source_bm_id: tokenSourceBmId
+    });
+    if (!mapped.id) return;
+    const existing = accountMap.get(mapped.id);
+    if (!existing) {
+      accountMap.set(mapped.id, mapped);
+    } else {
+      accountMap.set(mapped.id, {
+        ...existing,
+        ...mapped,
+        business_id: mapped.business_id || existing.business_id,
+        business_name: mapped.business_name || existing.business_name,
+        funding_source_details: mapped.funding_source_details || existing.funding_source_details
+      });
+    }
+  };
+
   try {
     // 1. Owned Accounts for BM
     try {
-      const owned = await fetchAllPages(`${GRAPH_API_BASE}/${bmId}/owned_ad_accounts`, {
-        access_token: cleanToken,
-        fields: 'id,name,account_status,currency,timezone_name,balance,amount_spent,spend_cap,is_prepay_account,min_daily_budget',
-        limit: 100
-      });
-      owned.forEach((acc: any) => {
-        const normId = normalizeAccountId(acc.id);
-        accountMap.set(normId, {
-          id: normId,
-          raw_id: toActAccountId(normId),
-          name: acc.name || `Conta ${normId}`,
-          account_status: acc.account_status ?? 1,
-          currency: acc.currency || 'BRL',
-          timezone_name: acc.timezone_name || 'America/Sao_Paulo',
-          business_id: bmId,
-          balance: acc.balance !== undefined ? parseFloat(acc.balance) / 100 : 0,
-          amount_spent: acc.amount_spent !== undefined ? parseFloat(acc.amount_spent) / 100 : 0,
-          spend_cap: acc.spend_cap !== undefined ? parseFloat(acc.spend_cap) / 100 : 0,
-          is_prepay_account: Boolean(acc.is_prepay_account),
-          min_daily_budget: acc.min_daily_budget !== undefined ? parseFloat(acc.min_daily_budget) / 100 : 0
-        });
-      });
+      const owned = await fetchAccountListWithFallback(
+        `${GRAPH_API_BASE}/${bmId}/owned_ad_accounts`,
+        cleanToken,
+        false
+      );
+      owned.forEach(upsertMapped);
     } catch {}
 
     // 2. Client Accounts for BM
     try {
-      const client = await fetchAllPages(`${GRAPH_API_BASE}/${bmId}/client_ad_accounts`, {
-        access_token: cleanToken,
-        fields: 'id,name,account_status,currency,timezone_name,balance,amount_spent,spend_cap,is_prepay_account,min_daily_budget',
-        limit: 100
-      });
-      client.forEach((acc: any) => {
-        const normId = normalizeAccountId(acc.id);
-        if (!accountMap.has(normId)) {
-          accountMap.set(normId, {
-            id: normId,
-            raw_id: toActAccountId(normId),
-            name: acc.name || `Conta ${normId}`,
-            account_status: acc.account_status ?? 1,
-            currency: acc.currency || 'BRL',
-            timezone_name: acc.timezone_name || 'America/Sao_Paulo',
-            business_id: bmId,
-            balance: acc.balance !== undefined ? parseFloat(acc.balance) / 100 : 0,
-            amount_spent: acc.amount_spent !== undefined ? parseFloat(acc.amount_spent) / 100 : 0,
-            spend_cap: acc.spend_cap !== undefined ? parseFloat(acc.spend_cap) / 100 : 0,
-            is_prepay_account: Boolean(acc.is_prepay_account),
-            min_daily_budget: acc.min_daily_budget !== undefined ? parseFloat(acc.min_daily_budget) / 100 : 0
-          });
-        }
-      });
+      const client = await fetchAccountListWithFallback(
+        `${GRAPH_API_BASE}/${bmId}/client_ad_accounts`,
+        cleanToken,
+        false
+      );
+      client.forEach(upsertMapped);
     } catch {}
   } catch (err) {
     console.warn(`Failed to fetch ad accounts for BM ${bmId}:`, err);
@@ -179,151 +550,399 @@ export async function fetchAdAccountsForBM(token: string, bmId: string): Promise
   return Array.from(accountMap.values()).filter(acc => !acc.business_id || acc.business_id === bmId);
 }
 
-// Full Paginated Graph API Fetcher with Rate-Limit Handling
+// Full Paginated Graph API Fetcher with Rate-Limit Handling (suporta dezenas de BMs e centenas de contas)
 async function fetchAllPages(url: string, initialParams: Record<string, any>): Promise<any[]> {
   let allData: any[] = [];
   let nextUrl: string | null = null;
 
-  try {
-    const res = await axios.get(url, { params: initialParams, timeout: 10000 });
-    if (res.data && Array.isArray(res.data.data)) {
-      allData = [...res.data.data];
-    }
-    if (res.data && res.data.paging && res.data.paging.next) {
-      nextUrl = res.data.paging.next;
-    }
+  const res = await axios.get(url, { params: initialParams, timeout: 25000 });
+  if (res.data && Array.isArray(res.data.data)) {
+    allData = [...res.data.data];
+  }
+  if (res.data && res.data.paging && res.data.paging.next) {
+    nextUrl = res.data.paging.next;
+  }
 
-    // Paginate through paging.next until exhausted
-    let safetyCounter = 0;
-    while (nextUrl && safetyCounter < 10) {
-      safetyCounter++;
-      try {
-        const pageRes = await axios.get(nextUrl, { timeout: 10000 });
-        if (pageRes.data && Array.isArray(pageRes.data.data)) {
-          allData = [...allData, ...pageRes.data.data];
-        }
-        nextUrl = pageRes.data?.paging?.next || null;
-      } catch (pageErr) {
-        console.warn('Pagination page fetch interrupted:', pageErr);
-        break;
+  let safetyCounter = 0;
+  while (nextUrl && safetyCounter < 40) {
+    safetyCounter++;
+    const currentUrl: string = nextUrl;
+    try {
+      const pageRes = await axios.get(currentUrl, { timeout: 25000 });
+      if (pageRes.data && Array.isArray(pageRes.data.data)) {
+        allData = [...allData, ...pageRes.data.data];
       }
+      nextUrl = pageRes.data?.paging?.next || null;
+    } catch (pageErr: any) {
+      const code = pageErr?.response?.data?.error?.code;
+      const status = pageErr?.response?.status;
+      if (code === 4 || code === 17 || code === 80004 || (status && status >= 500) || pageErr?.code === 'ECONNABORTED') {
+        await new Promise(resolve => setTimeout(resolve, 750));
+        try {
+          const retryRes = await axios.get(currentUrl, { timeout: 25000 });
+          if (retryRes.data && Array.isArray(retryRes.data.data)) {
+            allData = [...allData, ...retryRes.data.data];
+          }
+          nextUrl = retryRes.data?.paging?.next || null;
+          continue;
+        } catch (retryErr) {
+          console.warn('Pagination retry failed:', formatMetaApiError(retryErr));
+          break;
+        }
+      }
+      console.warn('Pagination page fetch interrupted:', formatMetaApiError(pageErr));
+      break;
     }
-  } catch (err) {
-    throw err;
   }
 
   return allData;
 }
 
-// Strict Ingestion & Normalization for Ad Accounts
-export async function fetchAdAccounts(token: string): Promise<MetaAdAccount[]> {
-  if (!token || token.trim().length < 10) {
-    return [];
+async function runBmPool<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  let cursor = 0;
+  const runWorker = async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) break;
+      await worker(items[idx]);
+      if (cursor < items.length) {
+        await new Promise(resolve => setTimeout(resolve, 80));
+      }
+    }
+  };
+  const count = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(Array.from({ length: count }, () => runWorker()));
+}
+
+// Strict Ingestion & Normalization for Ad Accounts (inclui funding_source_details e disable_reason)
+// Otimizado para perfis pessoais com 30–50+ BMs via concorrência controlada
+export async function fetchAdAccounts(
+  token: string,
+  onProgress?: (done: number, total: number) => void
+): Promise<MetaAdAccount[]> {
+  const result = await fetchAdAccountsAndBusinesses(token, onProgress);
+  return result.accounts;
+}
+
+async function fetchAdAccountsAndBusinesses(
+  token: string,
+  onProgress?: (done: number, total: number) => void
+): Promise<{
+  accounts: MetaAdAccount[];
+  businesses: Array<{ id: string; name: string }>;
+  diagnostics: MetaSyncDiagnostics;
+}> {
+  const cleanToken = (token || '').trim();
+  const isFallbackSystemToken = cleanToken === ADMIN_META_TOKEN;
+
+  if (cleanToken.length < 10) {
+    return {
+      accounts: [],
+      businesses: [],
+      diagnostics: {
+        isFallbackSystemToken: false,
+        grantedPermissions: [],
+        directAccountsCount: 0,
+        businessesCount: 0,
+        bmAccountsCount: 0,
+        totalAccountsCount: 0,
+        warnings: ['Token de acesso ausente.'],
+        syncedAt: new Date().toISOString()
+      }
+    };
   }
 
   const accountMap = new Map<string, MetaAdAccount>();
-  const cleanToken = token.trim();
+  const businessMap = new Map<string, { id: string; name: string }>();
+  const warnings: string[] = [];
+  let directAccountsCount = 0;
+  let bmAccountsCount = 0;
+  let tokenOwnerId: string | undefined;
+  let tokenOwnerName: string | undefined;
+  let grantedPermissions: string[] = [];
+
+  const mergeAccount = (mapped: MetaAdAccount) => {
+    if (!mapped.id) return;
+    if (mapped.business_id && !businessMap.has(mapped.business_id)) {
+      businessMap.set(mapped.business_id, {
+        id: mapped.business_id,
+        name: mapped.business_name || `BM ${mapped.business_id}`
+      });
+    }
+    const existing = accountMap.get(mapped.id);
+    if (!existing) {
+      accountMap.set(mapped.id, mapped);
+      return;
+    }
+    accountMap.set(mapped.id, {
+      ...existing,
+      ...mapped,
+      business_id: existing.business_id || mapped.business_id,
+      business_name: existing.business_name || mapped.business_name,
+      funding_source_details: mapped.funding_source_details || existing.funding_source_details,
+      detected_payment_method:
+        mapped.detected_payment_method !== 'UNKNOWN'
+          ? mapped.detected_payment_method
+          : existing.detected_payment_method,
+      payment_label:
+        mapped.detected_payment_method !== 'UNKNOWN' ? mapped.payment_label : existing.payment_label,
+      meta_available_balance:
+        mapped.meta_available_balance !== null && mapped.meta_available_balance !== undefined
+          ? mapped.meta_available_balance
+          : existing.meta_available_balance
+    });
+  };
 
   try {
-    // 1. Fetch direct user ad accounts
-    const directAccounts = await fetchAllPages(`${GRAPH_API_BASE}/me/adaccounts`, {
-      access_token: cleanToken,
-      fields: 'id,name,account_status,currency,timezone_name,business,balance,amount_spent,spend_cap,is_prepay_account,min_daily_budget',
-      limit: 100
-    });
-
-    directAccounts.forEach((acc: any) => {
-      const normId = normalizeAccountId(acc.id);
-      accountMap.set(normId, {
-        id: normId,
-        raw_id: toActAccountId(normId),
-        name: acc.name ? `${acc.name} ${acc.business ? `(${acc.business.name || 'BM'})` : ''}` : `Conta ${normId}`,
-        account_status: acc.account_status ?? 1,
-        currency: acc.currency || 'BRL',
-        timezone_name: acc.timezone_name || 'America/Sao_Paulo',
-        business_id: acc.business?.id,
-        business_name: acc.business?.name,
-        balance: acc.balance !== undefined ? parseFloat(acc.balance) / 100 : 0,
-        amount_spent: acc.amount_spent !== undefined ? parseFloat(acc.amount_spent) / 100 : 0,
-        spend_cap: acc.spend_cap !== undefined ? parseFloat(acc.spend_cap) / 100 : 0,
-        is_prepay_account: Boolean(acc.is_prepay_account),
-        min_daily_budget: acc.min_daily_budget !== undefined ? parseFloat(acc.min_daily_budget) / 100 : 0
-      });
-    });
-
-    // 2. Fetch Business Portfolios
-    try {
-      const businesses = await fetchAllPages(`${GRAPH_API_BASE}/me/businesses`, {
+    // 1. Inspeciona dono/permissões do token + contas diretas (/me/adaccounts) + BMs (/me/businesses) em paralelo
+    const [tokenInfoRes, directRes, businessesRes] = await Promise.allSettled([
+      inspectMetaToken(cleanToken),
+      fetchAccountListWithFallback(`${GRAPH_API_BASE}/me/adaccounts`, cleanToken, true),
+      fetchAllPages(`${GRAPH_API_BASE}/me/businesses`, {
         access_token: cleanToken,
         fields: 'id,name',
-        limit: 25
+        limit: 100
+      })
+    ]);
+
+    if (tokenInfoRes.status === 'fulfilled') {
+      tokenOwnerId = tokenInfoRes.value.id;
+      tokenOwnerName = tokenInfoRes.value.name;
+      grantedPermissions = tokenInfoRes.value.grantedPermissions || [];
+      if (tokenInfoRes.value.error) {
+        warnings.push(`Validação do perfil (/me): ${tokenInfoRes.value.error}`);
+      }
+      if (grantedPermissions.length > 0) {
+        if (!grantedPermissions.includes('ads_read')) {
+          warnings.push('Permissão "ads_read" não foi concedida no login do Facebook.');
+        }
+        if (!grantedPermissions.includes('business_management')) {
+          warnings.push(
+            'Permissão "business_management" não foi concedida — apenas contas diretas do perfil são visíveis.'
+          );
+        }
+      }
+    }
+
+    if (directRes.status === 'fulfilled') {
+      directAccountsCount = directRes.value.length;
+      directRes.value.forEach((acc: any) => {
+        mergeAccount(mapRawMetaAdAccount(acc));
+      });
+    } else {
+      warnings.push(`Falha ao listar contas diretas (/me/adaccounts): ${formatMetaApiError(directRes.reason)}`);
+    }
+
+    const discoveredBusinesses: Array<{ id: string; name: string }> = [];
+    if (businessesRes.status === 'fulfilled') {
+      businessesRes.value.forEach((b: any) => {
+        if (b?.id) {
+          const entry = { id: String(b.id), name: b.name || `BM ${b.id}` };
+          discoveredBusinesses.push(entry);
+          businessMap.set(entry.id, entry);
+        }
+      });
+    } else {
+      warnings.push(`Falha ao listar Business Managers (/me/businesses): ${formatMetaApiError(businessesRes.reason)}`);
+    }
+
+    // 2. Varre owned_ad_accounts e client_ad_accounts de todas as BMs em lotes paralelos (concorrência = 4)
+    if (discoveredBusinesses.length > 0) {
+      let doneBms = 0;
+      const bmSeenIds = new Set<string>();
+      onProgress?.(0, discoveredBusinesses.length);
+
+      await runBmPool(discoveredBusinesses, 4, async biz => {
+        const [ownedRes, clientRes] = await Promise.allSettled([
+          fetchAccountListWithFallback(
+            `${GRAPH_API_BASE}/${biz.id}/owned_ad_accounts`,
+            cleanToken,
+            false
+          ),
+          fetchAccountListWithFallback(
+            `${GRAPH_API_BASE}/${biz.id}/client_ad_accounts`,
+            cleanToken,
+            false
+          )
+        ]);
+
+        if (ownedRes.status === 'fulfilled') {
+          ownedRes.value.forEach((acc: any) => {
+            const mapped = mapRawMetaAdAccount(acc, {
+              business_id: biz.id,
+              business_name: biz.name
+            });
+            if (mapped.id) bmSeenIds.add(mapped.id);
+            mergeAccount(mapped);
+          });
+        }
+
+        if (clientRes.status === 'fulfilled') {
+          clientRes.value.forEach((acc: any) => {
+            const mapped = mapRawMetaAdAccount(acc, {
+              business_id: biz.id,
+              business_name: biz.name
+            });
+            if (mapped.id) bmSeenIds.add(mapped.id);
+            mergeAccount(mapped);
+          });
+        }
+
+        doneBms++;
+        onProgress?.(doneBms, discoveredBusinesses.length);
       });
 
-      for (const biz of businesses) {
-        // Fetch owned ad accounts
-        try {
-          const owned = await fetchAllPages(`${GRAPH_API_BASE}/${biz.id}/owned_ad_accounts`, {
-            access_token: cleanToken,
-            fields: 'id,name,account_status,currency,timezone_name,balance,amount_spent,spend_cap,is_prepay_account,min_daily_budget',
-            limit: 100
-          });
-          owned.forEach((acc: any) => {
-            const normId = normalizeAccountId(acc.id);
-            if (!accountMap.has(normId)) {
-              accountMap.set(normId, {
-                id: normId,
-                raw_id: toActAccountId(normId),
-                name: acc.name ? `${acc.name} (${biz.name})` : `Conta ${normId}`,
-                account_status: acc.account_status ?? 1,
-                currency: acc.currency || 'BRL',
-                timezone_name: acc.timezone_name || 'America/Sao_Paulo',
-                business_id: biz.id,
-                business_name: biz.name,
-                balance: acc.balance !== undefined ? parseFloat(acc.balance) / 100 : 0,
-                amount_spent: acc.amount_spent !== undefined ? parseFloat(acc.amount_spent) / 100 : 0,
-                spend_cap: acc.spend_cap !== undefined ? parseFloat(acc.spend_cap) / 100 : 0,
-                is_prepay_account: Boolean(acc.is_prepay_account),
-                min_daily_budget: acc.min_daily_budget !== undefined ? parseFloat(acc.min_daily_budget) / 100 : 0
-              });
-            }
-          });
-        } catch {}
-
-        // Fetch client ad accounts
-        try {
-          const client = await fetchAllPages(`${GRAPH_API_BASE}/${biz.id}/client_ad_accounts`, {
-            access_token: cleanToken,
-            fields: 'id,name,account_status,currency,timezone_name,balance,amount_spent,spend_cap,is_prepay_account,min_daily_budget',
-            limit: 100
-          });
-          client.forEach((acc: any) => {
-            const normId = normalizeAccountId(acc.id);
-            if (!accountMap.has(normId)) {
-              accountMap.set(normId, {
-                id: normId,
-                raw_id: toActAccountId(normId),
-                name: acc.name ? `${acc.name} (${biz.name})` : `Conta ${normId}`,
-                account_status: acc.account_status ?? 1,
-                currency: acc.currency || 'BRL',
-                timezone_name: acc.timezone_name || 'America/Sao_Paulo',
-                business_id: biz.id,
-                business_name: biz.name,
-                balance: acc.balance !== undefined ? parseFloat(acc.balance) / 100 : 0,
-                amount_spent: acc.amount_spent !== undefined ? parseFloat(acc.amount_spent) / 100 : 0,
-                spend_cap: acc.spend_cap !== undefined ? parseFloat(acc.spend_cap) / 100 : 0,
-                is_prepay_account: Boolean(acc.is_prepay_account),
-                min_daily_budget: acc.min_daily_budget !== undefined ? parseFloat(acc.min_daily_budget) / 100 : 0
-              });
-            }
-          });
-        } catch {}
-      }
-    } catch {}
+      bmAccountsCount = bmSeenIds.size;
+    }
   } catch (err) {
     console.warn('Meta API ad accounts fetch failed:', err);
+    warnings.push(formatMetaApiError(err));
   }
 
-  return Array.from(accountMap.values());
+  const finalAccounts = Array.from(accountMap.values());
+  const finalBusinesses = Array.from(businessMap.values());
+
+  return {
+    accounts: finalAccounts,
+    businesses: finalBusinesses,
+    diagnostics: {
+      tokenOwnerId,
+      tokenOwnerName,
+      isFallbackSystemToken,
+      grantedPermissions,
+      directAccountsCount,
+      businessesCount: finalBusinesses.length,
+      bmAccountsCount,
+      totalAccountsCount: finalAccounts.length,
+      warnings,
+      syncedAt: new Date().toISOString()
+    }
+  };
+}
+
+/**
+ * Consolida contas de anúncios de múltiplas Business Managers (token principal / Facebook OAuth + BMs extras).
+ * Preserva sem duplicação o ID da conta, a BM associada e qual token atende cada conta.
+ */
+export async function fetchAllMultiBmAccounts(
+  mainToken: string,
+  extraBms: BmConnection[] = [],
+  onProgress?: (done: number, total: number) => void
+): Promise<{
+  accounts: MetaAdAccount[];
+  businesses: Array<{ id: string; name: string; source: 'main' | 'extra' }>;
+  accountTokenMap: Record<string, string>;
+  diagnostics: MetaSyncDiagnostics;
+}> {
+  const cleanMain = (mainToken || '').trim();
+  const accountMap = new Map<string, MetaAdAccount>();
+  const businessMap = new Map<string, { id: string; name: string; source: 'main' | 'extra' }>();
+  const accountTokenMap: Record<string, string> = {};
+
+  let diagnostics: MetaSyncDiagnostics = {
+    isFallbackSystemToken: cleanMain === ADMIN_META_TOKEN,
+    grantedPermissions: [],
+    directAccountsCount: 0,
+    businessesCount: 0,
+    bmAccountsCount: 0,
+    totalAccountsCount: 0,
+    warnings: [],
+    syncedAt: new Date().toISOString()
+  };
+
+  const upsert = (acc: MetaAdAccount, tokenUsed: string) => {
+    if (!acc.id) return;
+    if (acc.business_id && !businessMap.has(acc.business_id)) {
+      businessMap.set(acc.business_id, {
+        id: acc.business_id,
+        name: acc.business_name || `BM ${acc.business_id}`,
+        source: acc.token_source_bm_id ? 'extra' : 'main'
+      });
+    }
+    const existing = accountMap.get(acc.id);
+    if (!existing) {
+      accountMap.set(acc.id, acc);
+      if (tokenUsed) accountTokenMap[acc.id] = tokenUsed;
+    } else {
+      accountMap.set(acc.id, {
+        ...existing,
+        ...acc,
+        business_id: acc.business_id || existing.business_id,
+        business_name: acc.business_name || existing.business_name,
+        funding_source_details: acc.funding_source_details || existing.funding_source_details,
+        detected_payment_method:
+          acc.detected_payment_method && acc.detected_payment_method !== 'UNKNOWN'
+            ? acc.detected_payment_method
+            : existing.detected_payment_method,
+        payment_label:
+          acc.detected_payment_method && acc.detected_payment_method !== 'UNKNOWN'
+            ? acc.payment_label
+            : existing.payment_label,
+        meta_available_balance:
+          acc.meta_available_balance !== null && acc.meta_available_balance !== undefined
+            ? acc.meta_available_balance
+            : existing.meta_available_balance,
+        token_source_bm_id: acc.token_source_bm_id || existing.token_source_bm_id
+      });
+      if (tokenUsed && (acc.token_source_bm_id || !accountTokenMap[acc.id])) {
+        accountTokenMap[acc.id] = tokenUsed;
+      }
+    }
+  };
+
+  // 1. Contas e BMs descobertas pelo token principal (ou Login com Facebook)
+  if (cleanMain.length >= 10) {
+    const mainRes = await fetchAdAccountsAndBusinesses(cleanMain, onProgress);
+    diagnostics = mainRes.diagnostics;
+
+    mainRes.businesses.forEach(b => {
+      businessMap.set(b.id, { id: b.id, name: b.name, source: 'main' });
+    });
+    mainRes.accounts.forEach(acc => upsert(acc, cleanMain));
+  }
+
+  // 2. BMs adicionais cadastradas manualmente no registro Multi-BM (com token próprio opcional)
+  const activeExtras = (extraBms || []).filter(bm => bm.is_active && bm.bm_id);
+  for (const bm of activeExtras) {
+    const bmToken = bm.access_token?.trim() || cleanMain;
+    businessMap.set(bm.bm_id, {
+      id: bm.bm_id,
+      name: bm.bm_name || `BM ${bm.bm_id}`,
+      source: 'extra'
+    });
+
+    if (bmToken.length < 10) continue;
+
+    try {
+      const bmAccounts = await fetchAdAccountsForBM(
+        bmToken,
+        bm.bm_id,
+        bm.bm_name,
+        bm.access_token?.trim() ? bm.bm_id : undefined
+      );
+      bmAccounts.forEach(acc => upsert(acc, bmToken));
+    } catch (err) {
+      console.warn(`Falha ao buscar contas da BM extra ${bm.bm_id} (${bm.bm_name}):`, err);
+    }
+  }
+
+  const finalAccounts = Array.from(accountMap.values());
+  const finalBusinesses = Array.from(businessMap.values());
+
+  return {
+    accounts: finalAccounts,
+    businesses: finalBusinesses,
+    accountTokenMap,
+    diagnostics: {
+      ...diagnostics,
+      businessesCount: finalBusinesses.length,
+      totalAccountsCount: finalAccounts.length
+    }
+  };
 }
 
 /**
@@ -334,31 +953,32 @@ export async function fetchSingleAdAccount(token: string, rawAccountId: string):
   if (!cleanId) return null;
 
   const cleanToken = token?.trim() || ADMIN_META_TOKEN;
-  try {
+  const fetchWithFields = async (fields: string) => {
     const res = await axios.get(`${GRAPH_API_BASE}/act_${cleanId}`, {
       params: {
         access_token: cleanToken,
-        fields: 'id,name,account_id,account_status,currency,timezone_name,balance,amount_spent,spend_cap,is_prepay_account,min_daily_budget'
+        fields
       },
       timeout: 10000
     });
+    return res.data;
+  };
 
-    const data = res.data;
-    if (data && data.name) {
-      const normId = normalizeAccountId(data.id || data.account_id || cleanId);
-      return {
-        id: normId,
-        raw_id: toActAccountId(normId),
-        name: data.name,
-        account_status: data.account_status ?? 1,
-        currency: data.currency || 'BRL',
-        timezone_name: data.timezone_name || 'America/Sao_Paulo',
-        balance: data.balance !== undefined ? parseFloat(data.balance) / 100 : 0,
-        amount_spent: data.amount_spent !== undefined ? parseFloat(data.amount_spent) / 100 : 0,
-        spend_cap: data.spend_cap !== undefined ? parseFloat(data.spend_cap) / 100 : 0,
-        is_prepay_account: Boolean(data.is_prepay_account),
-        min_daily_budget: data.min_daily_budget !== undefined ? parseFloat(data.min_daily_budget) / 100 : 0
-      };
+  try {
+    let data: any;
+    try {
+      data = await fetchWithFields(AD_ACCOUNT_WITH_BUSINESS_FIELDS);
+    } catch (firstErr: any) {
+      const code = firstErr?.response?.data?.error?.code;
+      if (code === 100 || firstErr?.response?.status === 400) {
+        data = await fetchWithFields(AD_ACCOUNT_LEGACY_FIELDS);
+      } else {
+        throw firstErr;
+      }
+    }
+
+    if (data && (data.name || data.id || data.account_id)) {
+      return mapRawMetaAdAccount(data);
     }
   } catch (err: any) {
     console.warn(`Falha ao buscar conta act_${cleanId} na Graph API:`, err?.response?.data || err?.message);

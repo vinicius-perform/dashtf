@@ -1,11 +1,13 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
-import { Calendar, ChevronLeft, ChevronRight } from 'lucide-react';
-
-import { 
-  getTodayRange, 
-  getYesterdayRange, 
-  getLast7DaysRange, 
-  getThisMonthRange, 
+import { Calendar, ChevronDown, ChevronLeft, ChevronRight, Check } from 'lucide-react';
+import {
+  DatePresetId,
+  getTodayRange,
+  getYesterdayRange,
+  getLast7DaysRange,
+  getLast14DaysRange,
+  getLast30DaysRange,
+  getThisMonthRange,
   getLastMonthRange,
   formatDateRangeLabel
 } from '../utils/timezone';
@@ -14,6 +16,7 @@ export interface DateRange {
   startDate: string; // YYYY-MM-DD
   endDate: string;   // YYYY-MM-DD
   label: string;
+  presetId?: DatePresetId | null;
 }
 
 interface DateRangePickerProps {
@@ -23,12 +26,18 @@ interface DateRangePickerProps {
   align?: 'left' | 'right';
 }
 
-const PRESET_TABS = [
+const PRESET_OPTIONS: Array<{
+  id: DatePresetId;
+  label: string;
+  getRange: (tz?: string) => DateRange;
+}> = [
   { id: 'hoje', label: 'Hoje', getRange: getTodayRange },
   { id: 'ontem', label: 'Ontem', getRange: getYesterdayRange },
   { id: '7d', label: 'Últimos 7 dias', getRange: getLast7DaysRange },
+  { id: '14d', label: 'Últimos 14 dias', getRange: getLast14DaysRange },
+  { id: '30d', label: 'Últimos 30 dias', getRange: getLast30DaysRange },
   { id: 'este_mes', label: 'Este mês', getRange: getThisMonthRange },
-  { id: 'mes_anterior', label: 'Mês anterior', getRange: getLastMonthRange },
+  { id: 'mes_anterior', label: 'Mês anterior', getRange: getLastMonthRange }
 ];
 
 const MONTH_NAMES = [
@@ -36,54 +45,61 @@ const MONTH_NAMES = [
   'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'
 ];
 
-const WEEKDAYS = ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sab'];
+const WEEKDAYS = ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sáb'];
 
-export const DateRangePicker: React.FC<DateRangePickerProps> = ({ 
-  value, 
-  onChange, 
+export const DateRangePicker: React.FC<DateRangePickerProps> = ({
+  value,
+  onChange,
   timezone = 'America/Sao_Paulo',
   align = 'left'
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [tempStart, setTempStart] = useState<string | null>(null);
-  
+
   const todayRange = getTodayRange(timezone);
-  const todayParts = (value.startDate || todayRange.startDate).split('-');
-  const initialYear = parseInt(todayParts[0]) || new Date().getFullYear();
-  const initialMonth = (parseInt(todayParts[1]) || (new Date().getMonth() + 1)) - 1;
+  const initialParts = (value.startDate || todayRange.startDate).split('-');
+  const initialYear = parseInt(initialParts[0], 10) || new Date().getFullYear();
+  const initialMonth = (parseInt(initialParts[1], 10) || new Date().getMonth() + 1) - 1;
 
   const [startMonth, setStartMonth] = useState<number>(initialMonth);
   const [startYear, setStartYear] = useState<number>(initialYear);
 
   const containerRef = useRef<HTMLDivElement>(null);
 
-  // Sync calendar display month when value changes
   useEffect(() => {
     if (value.startDate) {
       const parts = value.startDate.split('-');
       if (parts.length === 3) {
-        setStartYear(parseInt(parts[0]));
-        setStartMonth(parseInt(parts[1]) - 1);
+        setStartYear(parseInt(parts[0], 10));
+        setStartMonth(parseInt(parts[1], 10) - 1);
       }
     }
   }, [value.startDate]);
 
-  // Close when clicking outside
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setIsOpen(false);
+        setTempStart(null);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsOpen(false);
+        setTempStart(null);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
   }, []);
 
-  // Determina o preset ativo comparando as datas atuais com os intervalos pré-definidos
   const activePreset = useMemo(() => {
     if (!value.startDate || !value.endDate || tempStart) return null;
-
-    for (const preset of PRESET_TABS) {
+    for (const preset of PRESET_OPTIONS) {
       const pRange = preset.getRange(timezone);
       if (pRange.startDate === value.startDate && pRange.endDate === value.endDate) {
         return preset.id;
@@ -92,120 +108,127 @@ export const DateRangePicker: React.FC<DateRangePickerProps> = ({
     return null;
   }, [value.startDate, value.endDate, timezone, tempStart]);
 
-  const handlePresetSelect = (presetId: string) => {
-    const preset = PRESET_TABS.find(p => p.id === presetId);
+  const handlePresetSelect = (presetId: DatePresetId) => {
+    const preset = PRESET_OPTIONS.find(p => p.id === presetId);
     if (!preset) return;
 
     const range = preset.getRange(timezone);
-    range.label = formatDateRangeLabel(range.startDate, range.endDate, timezone);
     setTempStart(null);
 
     const sParts = range.startDate.split('-');
-    setStartYear(parseInt(sParts[0]));
-    setStartMonth(parseInt(sParts[1]) - 1);
+    setStartYear(parseInt(sParts[0], 10));
+    setStartMonth(parseInt(sParts[1], 10) - 1);
 
     onChange(range);
+    setIsOpen(false);
   };
 
-  const handleDateClick = (dayNum: number, mIdx: number, yNum: number) => {
-    const formatNum = (n: number) => (n < 10 ? `0${n}` : `${n}`);
-    const clickedStr = `${yNum}-${formatNum(mIdx + 1)}-${formatNum(dayNum)}`;
-
-    if (!tempStart) {
-      // First click: set temporary start date
-      setTempStart(clickedStr);
-      onChange({
-        startDate: clickedStr,
-        endDate: clickedStr,
-        label: formatDateRangeLabel(clickedStr, clickedStr, timezone)
-      });
+  const handlePrevMonth = () => {
+    if (startMonth === 0) {
+      setStartMonth(11);
+      setStartYear(y => y - 1);
     } else {
-      // Second click: finalize range between tempStart and clickedStr
-      const t1 = new Date(`${tempStart}T00:00:00`).getTime();
-      const t2 = new Date(`${clickedStr}T00:00:00`).getTime();
-
-      let finalStart = tempStart;
-      let finalEnd = clickedStr;
-
-      if (t2 < t1) {
-        finalStart = clickedStr;
-        finalEnd = tempStart;
-      }
-
-      setTempStart(null);
-
-      onChange({
-        startDate: finalStart,
-        endDate: finalEnd,
-        label: formatDateRangeLabel(finalStart, finalEnd, timezone)
-      });
+      setStartMonth(m => m - 1);
     }
   };
 
-  // Helper to render days grid for a given month/year
+  const handleNextMonth = () => {
+    if (startMonth === 11) {
+      setStartMonth(0);
+      setStartYear(y => y + 1);
+    } else {
+      setStartMonth(m => m + 1);
+    }
+  };
+
+  const handleDateClick = (dayNum: number, mIdx: number, yNum: number) => {
+    const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
+    const clickedStr = `${yNum}-${pad(mIdx + 1)}-${pad(dayNum)}`;
+
+    if (!tempStart) {
+      setTempStart(clickedStr);
+    } else {
+      const t1 = new Date(`${tempStart}T00:00:00`).getTime();
+      const t2 = new Date(`${clickedStr}T00:00:00`).getTime();
+
+      const finalStart = t2 < t1 ? clickedStr : tempStart;
+      const finalEnd = t2 < t1 ? tempStart : clickedStr;
+
+      setTempStart(null);
+      onChange({
+        startDate: finalStart,
+        endDate: finalEnd,
+        label: formatDateRangeLabel(finalStart, finalEnd, timezone),
+        presetId: null
+      });
+      setIsOpen(false);
+    }
+  };
+
   const renderMonthGrid = (monthIdx: number, yearNum: number) => {
     const daysInMonth = new Date(yearNum, monthIdx + 1, 0).getDate();
     const firstDayOfWeek = new Date(yearNum, monthIdx, 1).getDay();
-
-    // Previous month filler days
     const prevMonthDays = new Date(yearNum, monthIdx, 0).getDate();
-    const fillerDays = [];
+
+    const fillerDays: number[] = [];
     for (let i = firstDayOfWeek - 1; i >= 0; i--) {
       fillerDays.push(prevMonthDays - i);
     }
 
-    const days = [];
+    const days: number[] = [];
     for (let d = 1; d <= daysInMonth; d++) {
       days.push(d);
     }
 
-    const startMs = value.startDate ? new Date(`${value.startDate}T00:00:00`).getTime() : 0;
-    const endMs = value.endDate ? new Date(`${value.endDate}T00:00:00`).getTime() : 0;
+    const previewStart = tempStart || value.startDate;
+    const previewEnd = tempStart || value.endDate;
+    const startMs = previewStart ? new Date(`${previewStart}T00:00:00`).getTime() : 0;
+    const endMs = previewEnd ? new Date(`${previewEnd}T00:00:00`).getTime() : 0;
+    const todayStr = todayRange.startDate;
 
     return (
       <div className="space-y-2">
-        {/* Month Name Header */}
-        <div className="text-center font-bold text-sm text-white capitalize">
+        <div className="text-center font-bold text-xs text-zinc-900 capitalize tracking-wide">
           {MONTH_NAMES[monthIdx]} {yearNum}
         </div>
 
-        {/* Weekday Labels */}
-        <div className="grid grid-cols-7 text-center text-[11px] text-zinc-400 font-medium mb-1">
+        <div className="grid grid-cols-7 text-center text-[10px] text-zinc-400 font-semibold uppercase mb-1">
           {WEEKDAYS.map((w, idx) => (
             <span key={idx}>{w}</span>
           ))}
         </div>
 
-        {/* Calendar Days Matrix */}
         <div className="grid grid-cols-7 gap-1 text-center text-xs">
-          {/* Muted Filler Days from Previous Month */}
           {fillerDays.map((fd, idx) => (
-            <span key={`f-${idx}`} className="py-1.5 text-zinc-600 font-sans cursor-default">
+            <span key={`f-${idx}`} className="py-1.5 text-zinc-300 font-sans cursor-default">
               {fd}
             </span>
           ))}
 
-          {/* Actual Month Days */}
-          {days.map((d) => {
-            const formatNum = (n: number) => (n < 10 ? `0${n}` : `${n}`);
-            const cellDateStr = `${yearNum}-${formatNum(monthIdx + 1)}-${formatNum(d)}`;
+          {days.map(d => {
+            const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
+            const cellDateStr = `${yearNum}-${pad(monthIdx + 1)}-${pad(d)}`;
             const cellMs = new Date(`${cellDateStr}T00:00:00`).getTime();
 
-            const isStart = cellDateStr === value.startDate;
-            const isEnd = cellDateStr === value.endDate;
-            const isInRange = startMs && endMs && cellMs >= Math.min(startMs, endMs) && cellMs <= Math.max(startMs, endMs);
+            const isStart = cellDateStr === previewStart;
+            const isEnd = cellDateStr === previewEnd;
+            const isInRange =
+              startMs && endMs && cellMs >= Math.min(startMs, endMs) && cellMs <= Math.max(startMs, endMs);
+            const isToday = cellDateStr === todayStr;
 
             return (
               <button
                 key={d}
                 type="button"
                 onClick={() => handleDateClick(d, monthIdx, yearNum)}
-                className={`py-1.5 rounded-md font-semibold text-xs transition-all relative ${
+                className={`py-1.5 rounded-md font-semibold text-xs transition-all relative cursor-pointer ${
                   isStart || isEnd
-                    ? 'bg-brand-neon text-black font-extrabold shadow-md shadow-brand-neon/30 z-10'
+                    ? 'bg-zinc-900 text-brand-neon font-extrabold shadow-sm z-10'
                     : isInRange
-                    ? 'bg-[#536A00] text-brand-neon font-bold'
-                    : 'text-zinc-200 hover:bg-zinc-800 hover:text-white'
+                    ? 'bg-lime-100 text-zinc-900 font-bold'
+                    : isToday
+                    ? 'text-zinc-900 ring-1 ring-zinc-900/40 hover:bg-zinc-100'
+                    : 'text-zinc-700 hover:bg-zinc-100 hover:text-zinc-950'
                 }`}
               >
                 {d}
@@ -221,68 +244,107 @@ export const DateRangePicker: React.FC<DateRangePickerProps> = ({
   const nextMonthYear = startMonth === 11 ? startYear + 1 : startYear;
 
   return (
-    <div className={`relative ${isOpen ? 'z-40' : ''}`} ref={containerRef}>
-      {/* Date Range Trigger Pill */}
+    <div className={`relative ${isOpen ? 'z-50' : ''}`} ref={containerRef}>
+      {/* Trigger Pill */}
       <button
-        onClick={() => setIsOpen(!isOpen)}
-        className={`flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-bold transition-all select-none cursor-pointer ${
+        type="button"
+        onClick={() => {
+          setIsOpen(prev => !prev);
+          setTempStart(null);
+        }}
+        className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all select-none cursor-pointer ${
           isOpen
-            ? 'border-2 border-brand-neon text-brand-neon bg-brand-neon/10 shadow-lg shadow-brand-neon/20'
-            : 'border border-brand-border bg-brand-card text-zinc-200 hover:border-brand-neon/50'
+            ? 'border border-zinc-900 text-zinc-900 bg-zinc-50 shadow-sm'
+            : 'border border-zinc-200 bg-white text-zinc-700 hover:border-zinc-300 hover:text-zinc-950 shadow-sm'
         }`}
       >
-        <Calendar className="w-3.5 h-3.5 text-brand-neon" />
-        <span>{value.label}</span>
+        <Calendar className="w-3.5 h-3.5 text-zinc-600 shrink-0" />
+        <span className="whitespace-nowrap">{value.label}</span>
+        <ChevronDown
+          className={`w-3.5 h-3.5 text-zinc-400 transition-transform ${isOpen ? 'rotate-180 text-zinc-900' : ''}`}
+        />
       </button>
 
-      {/* Popover Calendar (Positioned with left-0 / align and z-[100] to expand rightward and float above sidebar) */}
+      {/* Popover Light Mode (Padrão Meta Ads) */}
       {isOpen && (
-        <div className={`absolute ${align === 'right' ? 'right-0' : 'left-0'} top-full mt-2 bg-[#121214] border border-brand-border rounded-2xl shadow-2xl z-[100] p-5 w-[540px] max-w-[90vw] space-y-4 animate-in fade-in zoom-in-95 duration-150`}>
-          {/* Top Horizontal Preset Tabs */}
-          <div className="flex items-center gap-6 text-xs font-semibold text-zinc-400 border-b border-brand-border/60 pb-3 px-1 overflow-x-auto">
-            {PRESET_TABS.map((preset) => {
-              const isActive = activePreset === preset.id;
-              return (
+        <div
+          className={`absolute ${
+            align === 'right' ? 'right-0' : 'left-0'
+          } top-full mt-2 bg-white border border-zinc-200 rounded-2xl shadow-2xl z-[100] overflow-hidden w-[690px] max-w-[94vw] animate-in fade-in zoom-in-95 duration-150`}
+        >
+          <div className="flex flex-col sm:flex-row">
+            {/* Coluna de Presets Rápidos */}
+            <div className="sm:w-48 bg-zinc-50 border-b sm:border-b-0 sm:border-r border-zinc-200 p-3 space-y-1 shrink-0">
+              <div className="px-2.5 py-1 text-[10px] font-bold text-zinc-400 uppercase tracking-wider">
+                Período rápido
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-1 gap-1">
+                {PRESET_OPTIONS.map(preset => {
+                  const isActive = activePreset === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => handlePresetSelect(preset.id)}
+                      className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-xs font-semibold transition-all text-left cursor-pointer ${
+                        isActive
+                          ? 'bg-zinc-900 text-white font-bold shadow-sm'
+                          : 'text-zinc-700 hover:bg-zinc-200/60 hover:text-zinc-950'
+                      }`}
+                    >
+                      <span className="truncate">{preset.label}</span>
+                      {isActive && <Check className="w-3.5 h-3.5 text-brand-neon shrink-0 stroke-[3]" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Coluna de Calendário Duplo */}
+            <div className="flex-1 p-4 space-y-3 bg-white">
+              <div className="flex items-center justify-between border-b border-zinc-100 pb-2.5">
+                <div className="text-xs font-semibold text-zinc-700">
+                  {tempStart ? (
+                    <span className="text-zinc-950 font-bold">
+                      Início: {tempStart.split('-').reverse().join('/')} — clique na data final
+                    </span>
+                  ) : (
+                    <span>Período personalizado</span>
+                  )}
+                </div>
+
+                {!activePreset && !tempStart && (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-zinc-900 text-brand-neon">
+                    Personalizado
+                  </span>
+                )}
+              </div>
+
+              <div className="relative">
                 <button
-                  key={preset.id}
                   type="button"
-                  onClick={() => handlePresetSelect(preset.id)}
-                  className={`transition-all shrink-0 pb-1 relative cursor-pointer ${
-                    isActive
-                      ? 'text-white font-bold after:content-[""] after:absolute after:left-0 after:right-0 after:-bottom-[13px] after:h-[2.5px] after:bg-brand-neon'
-                      : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
+                  onClick={handlePrevMonth}
+                  className="absolute left-0 top-0 p-1 rounded-md text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100 transition-colors z-10 cursor-pointer"
+                  title="Mês anterior"
                 >
-                  {preset.label}
+                  <ChevronLeft className="w-4 h-4" />
                 </button>
-              );
-            })}
-          </div>
 
-          {/* Navigation Controls & Dual Month Grid */}
-          <div className="relative">
-            {/* Prev Month Arrow */}
-            <button
-              type="button"
-              onClick={() => setStartMonth(startMonth === 0 ? 11 : startMonth - 1)}
-              className="absolute left-0 top-0.5 p-1 rounded-md text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors z-10"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
+                <button
+                  type="button"
+                  onClick={handleNextMonth}
+                  className="absolute right-0 top-0 p-1 rounded-md text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100 transition-colors z-10 cursor-pointer"
+                  title="Próximo mês"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
 
-            {/* Next Month Arrow */}
-            <button
-              type="button"
-              onClick={() => setStartMonth((startMonth + 1) % 12)}
-              className="absolute right-0 top-0.5 p-1 rounded-md text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors z-10"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
-
-            {/* Dual Month Side-by-Side Display */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-8 px-2 pt-1">
-              {renderMonthGrid(startMonth, startYear)}
-              {renderMonthGrid(nextMonthIdx, nextMonthYear)}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-6 px-2 pt-0.5">
+                  {renderMonthGrid(startMonth, startYear)}
+                  {renderMonthGrid(nextMonthIdx, nextMonthYear)}
+                </div>
+              </div>
             </div>
           </div>
         </div>
