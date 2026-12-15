@@ -10,10 +10,9 @@ import {
 import {
   getSavedMetaConfig,
   saveMetaConfig,
-  fetchAllMultiBmAccounts,
   ADMIN_META_TOKEN
-} from './services/metaDataEngine';
-import { fetchBmConnections } from './services/bmRegistryService';
+} from './services/metaCore';
+import { fetchBmConnections, getBmConnectionsSync } from './services/bmRegistryService';
 import {
   fetchUserMetaIntegration,
   getLocalUserMetaIntegrationSync,
@@ -44,8 +43,8 @@ const LoginView = React.lazy(() =>
   import('./components/LoginView').then(m => ({ default: m.LoginView }))
 );
 
-const ALL_META_ACCOUNTS_CACHE_KEY = 'dashtf_all_meta_accounts_cache_v1';
-const ALL_META_ACCOUNTS_TTL_MS = 15 * 60 * 1000; // 15 minutos
+const ALL_META_ACCOUNTS_CACHE_KEY = 'dashtf_all_meta_accounts_cache_v2';
+const ALL_META_ACCOUNTS_TTL_MS = 30 * 60 * 1000; // 30 minutos em localStorage (persiste entre abas)
 
 interface CachedMultiBmPayload {
   signature: string;
@@ -63,7 +62,7 @@ function buildMultiBmCacheSignature(token: string, extraBms: BmConnection[]): st
 
 function readCachedMultiBm(signature: string): CachedMultiBmPayload | null {
   try {
-    const raw = sessionStorage.getItem(ALL_META_ACCOUNTS_CACHE_KEY);
+    const raw = localStorage.getItem(ALL_META_ACCOUNTS_CACHE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as CachedMultiBmPayload;
     if (!parsed || parsed.signature !== signature) return null;
@@ -77,30 +76,75 @@ function readCachedMultiBm(signature: string): CachedMultiBmPayload | null {
 
 function writeCachedMultiBm(payload: CachedMultiBmPayload): void {
   try {
-    sessionStorage.setItem(ALL_META_ACCOUNTS_CACHE_KEY, JSON.stringify(payload));
+    localStorage.setItem(ALL_META_ACCOUNTS_CACHE_KEY, JSON.stringify(payload));
   } catch {}
 }
 
 function clearCachedMultiBm(): void {
   try {
-    sessionStorage.removeItem(ALL_META_ACCOUNTS_CACHE_KEY);
+    localStorage.removeItem(ALL_META_ACCOUNTS_CACHE_KEY);
   } catch {}
 }
 
+function buildInitialAuthAndMetaState(): {
+  session: any;
+  isAuthChecking: boolean;
+  metaConfig: MetaConfig;
+  isIntegrationLoaded: boolean;
+} {
+  const baseConfig = getSavedMetaConfig();
+  const localUser = getLocalAuthUser();
+  if (!localUser) {
+    return {
+      session: null,
+      isAuthChecking: true,
+      metaConfig: baseConfig,
+      isIntegrationLoaded: false
+    };
+  }
+
+  const localIntegration = getLocalUserMetaIntegrationSync(localUser.id);
+  const metaConfig: MetaConfig = localIntegration?.meta_access_token
+    ? {
+        ...baseConfig,
+        accessToken: localIntegration.meta_access_token,
+        isConnected: true,
+        tokenSource: localIntegration.token_source || 'manual_token',
+        tokenExpiresAt: localIntegration.token_expires_at ?? null,
+        fbUserId: localIntegration.fb_user_id ?? null,
+        fbUserName: localIntegration.fb_user_name ?? null,
+        fbAvatarUrl: localIntegration.fb_avatar_url ?? null
+      }
+    : baseConfig;
+
+  return {
+    session: {
+      user: localUser,
+      access_token: 'system_authenticated'
+    },
+    isAuthChecking: false,
+    metaConfig,
+    isIntegrationLoaded: Boolean(localIntegration?.meta_access_token)
+  };
+}
+
 export function App() {
-  // Auth Session State & Loading Guard
-  const [session, setSession] = useState<any>(null);
-  const [isAuthChecking, setIsAuthChecking] = useState<boolean>(true);
+  // Hidratação síncrona 0ms (sem flash de tela de carregamento e sem duplo disparo no boot)
+  const initialBoot = useMemo(() => buildInitialAuthAndMetaState(), []);
+  const [session, setSession] = useState<any>(initialBoot.session);
+  const [isAuthChecking, setIsAuthChecking] = useState<boolean>(initialBoot.isAuthChecking);
 
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<'gerenciador' | 'integracoes'>('gerenciador');
-  const [metaConfig, setMetaConfig] = useState<MetaConfig>(getSavedMetaConfig());
+  const [metaConfig, setMetaConfig] = useState<MetaConfig>(initialBoot.metaConfig);
   const [accounts, setAccounts] = useState<MetaAdAccount[]>([]);
-  const [extraBms, setExtraBms] = useState<BmConnection[]>([]);
+  const [extraBms, setExtraBms] = useState<BmConnection[]>(() => getBmConnectionsSync());
   const [accountTokenMap, setAccountTokenMap] = useState<Record<string, string>>({});
   const [syncDiagnostics, setSyncDiagnostics] = useState<MetaSyncDiagnostics | null>(null);
   const [isAccountsSyncing, setIsAccountsSyncing] = useState<boolean>(false);
-  const [isIntegrationLoaded, setIsIntegrationLoaded] = useState<boolean>(false);
+  const [isIntegrationLoaded, setIsIntegrationLoaded] = useState<boolean>(
+    initialBoot.isIntegrationLoaded
+  );
   const [oauthNotice, setOauthNotice] = useState<{
     type: 'loading' | 'success' | 'error';
     text: string;
@@ -191,6 +235,8 @@ export function App() {
       const seq = ++syncSeqRef.current;
       setIsAccountsSyncing(true);
       try {
+        // Code-splitting dinâmico: carrega metaDataEngine (95 kB + axios) sob demanda apenas ao varrer Multi-BM
+        const { fetchAllMultiBmAccounts } = await import('./services/metaDataEngine');
         const result = await fetchAllMultiBmAccounts(token, bmsToUse);
         if (seq !== syncSeqRef.current) {
           return null;
@@ -260,11 +306,13 @@ export function App() {
     accounts.length
   ]);
 
-  // Contas da carteira gerenciada ativa (enriquecidas com metadados de BM e pagamento da Meta)
+  // Contas da carteira gerenciada ativa (lookup O(1) via Map)
   const managedAccounts = useMemo(() => {
     if (portfolioItems.length > 0) {
+      const accById = new Map<string, MetaAdAccount>();
+      accounts.forEach(a => accById.set(a.id, a));
       return portfolioItems.map(p => {
-        const match = accounts.find(a => a.id === p.account_id);
+        const match = accById.get(p.account_id);
         return (
           match || {
             id: p.account_id,
@@ -613,6 +661,10 @@ export function App() {
     }
   }, []);
 
+  const handlePrefetchIntegrations = useCallback(() => {
+    import('./components/IntegrationsView').catch(() => {});
+  }, []);
+
   const handleMultiBmSynced = useCallback(
     (
       syncedAccounts: MetaAdAccount[],
@@ -692,6 +744,7 @@ export function App() {
         onLogout={handleLogout}
         isCollapsed={isSidebarCollapsed}
         onToggleCollapse={handleToggleSidebarCollapse}
+        onPrefetchIntegrations={handlePrefetchIntegrations}
       />
 
       <div className="flex-1 flex flex-col min-w-0 overflow-y-auto bg-white">

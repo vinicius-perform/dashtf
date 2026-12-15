@@ -1,19 +1,37 @@
 <!DOCTYPE html>
-<html lang="pt-BR" class="dark">
+<html lang="pt-BR">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/png" href="/favicon.png" />
     <link rel="shortcut icon" type="image/png" href="/favicon.png" />
     <link rel="apple-touch-icon" href="/favicon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>FAZENDO ACONTECER™ - Dashboard Meta Ads</title>
+    <title>FAZENDO ACONTECER™ - Torre de Controle Meta Ads</title>
+    <link rel="dns-prefetch" href="https://graph.facebook.com">
+    <link rel="dns-prefetch" href="https://aczsouypqgjlrqdmrtwq.supabase.co">
     <link rel="preconnect" href="https://graph.facebook.com" crossorigin>
     <link rel="preconnect" href="https://aczsouypqgjlrqdmrtwq.supabase.co" crossorigin>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+    <link
+      rel="preload"
+      as="style"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
+    />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
+    />
+    <noscript>
+      <link
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
+        rel="stylesheet"
+      />
+    </noscript>
   </head>
-  <body class="bg-brand-bg text-white font-sans antialiased selection:bg-brand-neon selection:text-black min-h-screen">
+  <body class="bg-white text-zinc-900 font-sans antialiased selection:bg-brand-neon selection:text-black min-h-screen">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

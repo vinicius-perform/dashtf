@@ -23,7 +23,7 @@ interface HeaderProps {
   onNavigateIntegrations?: () => void;
 }
 
-export const Header: React.FC<HeaderProps> = ({
+export const Header: React.FC<HeaderProps> = React.memo(({
   activeTab,
   metaConfig,
   accounts,
@@ -151,4 +151,6 @@ export const Header: React.FC<HeaderProps> = ({
       )}
     </header>
   );
-};
+});
+
+Header.displayName = 'Header';

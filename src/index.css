@@ -49,6 +49,12 @@
   will-change: transform;
 }
 
+/* Virtualização nativa CSS para grids com 60+ cards (pula layout/paint de cards fora da tela -> 120fps) */
+.ct-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 340px;
+}
+
 /* High Definition Shimmer Skeleton Animation */
 @keyframes shimmer {
   0% {

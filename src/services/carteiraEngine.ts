@@ -1,4 +1,3 @@
-import axios from 'axios';
 import {
   MetaConfig,
   MetaAdAccount,
@@ -15,8 +14,11 @@ import {
   buildDateParams,
   ADMIN_META_TOKEN,
   detectPaymentMethod,
-  getAccountStatusInfo
-} from './metaDataEngine';
+  getAccountStatusInfo,
+  metaFetchJson,
+  metaBatchPost,
+  MetaBatchSubRequest
+} from './metaCore';
 import {
   fetchAllClientConfigs,
   fetchDailyGoalsLeadsMap,
@@ -36,16 +38,42 @@ import {
 import { getDateInAccountTimezone } from '../utils/timezone';
 
 // ============================================================================
-// CONSTANTES DE ESCALA, BATCHING E CACHE (20–90+ CONTAS COM ALTA VELOCIDADE)
+// CONSTANTES DE ESCALA, META BATCH API E CACHE SWR (20–90+ CONTAS ULTRA-RÁPIDO)
 // ============================================================================
-const BATCH_CONCURRENCY = 6; // Máximo de 6 contas consultadas simultaneamente
-const WORKER_PACE_MS = 30; // Espaçamento suave apenas após chamadas reais à rede (0ms em cache hit)
-const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutos de TTL (botão Atualizar limpa imediatamente)
+const BATCH_CONCURRENCY = 6; // Concorrência do fallback individual por conta
+const META_BATCH_MAX_SUBREQUESTS = 12; // Até 6 contas cold (12 sub-req) ou 12 contas warm (12 sub-req) por POST
+const META_BATCH_PARALLEL_WAVES = 3; // 3 Batch POSTs simultâneos (~18–36 contas por onda)
+const WORKER_PACE_MS = 20;
+const CACHE_TTL_MS = 10 * 60 * 1000; // 10 min para insights de período
+const BASELINE_TTL_MS = 15 * 60 * 1000; // 15 min para metadados/campanhas/7d (persistido em localStorage)
+const SNAPSHOT_FRESH_TTL_MS = 3 * 60 * 1000; // 3 min: troca de aba/gestor instantânea (0ms, 0 chamadas)
+const SNAPSHOT_STALE_TTL_MS = 60 * 60 * 1000; // 60 min: hidratação SWR instantânea ao reabrir o site
 
 const SPEND_CACHE_KEY = 'dashtf_carteira_spend_cache';
-const PERIOD_SESSION_KEY = 'dashtf_carteira_period_cache_v7';
-const BASELINE_SESSION_KEY = 'dashtf_carteira_baseline_cache_v6';
-const SNAPSHOT_SESSION_PREFIX = 'dashtf_ct_snapshot_v7_';
+const PERIOD_SESSION_KEY = 'dashtf_carteira_period_cache_v8';
+const BASELINE_STORAGE_KEY = 'dashtf_carteira_baseline_cache_v8';
+const SNAPSHOT_STORAGE_PREFIX = 'dashtf_ct_snapshot_v8_';
+
+const CAMPAIGN_EFFECTIVE_STATUSES = [
+  'ACTIVE',
+  'PAUSED',
+  'IN_PROCESS',
+  'WITH_ISSUES',
+  'PENDING_REVIEW',
+  'CAMPAIGN_PAUSED'
+];
+
+const PERIOD_INSIGHTS_FIELDS =
+  'campaign_id,campaign_name,objective,spend,impressions,clicks,inline_link_clicks,instagram_profile_follow,instagram_profile_visits,actions,conversions,cost_per_action_type';
+
+function buildNestedBaselineFields(since: string, until: string): string {
+  const tr = JSON.stringify({ since, until });
+  return [
+    'account_status,disable_reason,currency,timezone_name,balance,amount_spent,spend_cap,is_prepay_account,funding_source,funding_source_details{id,display_string,type},business{id,name}',
+    `campaigns.limit(120).effective_status(${JSON.stringify(CAMPAIGN_EFFECTIVE_STATUSES)}){id,status,effective_status,objective,daily_budget,adsets.limit(10){effective_status,daily_budget,optimization_goal,destination_type}}`,
+    `insights.time_range(${tr}).time_increment(1){spend}`
+  ].join(',');
+}
 
 export interface FetchCarteiraOptions {
   forceRefresh?: boolean;
@@ -95,17 +123,17 @@ interface AccountBaselineCached {
   fetchedAt: number;
 }
 
-// Caches em memória (com espelho em sessionStorage para sobreviver a troca de aba)
+// Caches em memória (espelhados em sessionStorage/localStorage para sobreviver a troca de aba e reabertura)
 const periodInsightCache = new Map<string, PeriodInsightCached>();
 const baselineCache = new Map<string, AccountBaselineCached>();
 
 function hydrateSessionCaches(): void {
+  const now = Date.now();
   if (periodInsightCache.size === 0) {
     try {
       const raw = sessionStorage.getItem(PERIOD_SESSION_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as Record<string, PeriodInsightCached>;
-        const now = Date.now();
         Object.entries(parsed).forEach(([k, v]) => {
           if (v && now - v.fetchedAt < CACHE_TTL_MS) {
             periodInsightCache.set(k, v);
@@ -117,12 +145,11 @@ function hydrateSessionCaches(): void {
 
   if (baselineCache.size === 0) {
     try {
-      const raw = sessionStorage.getItem(BASELINE_SESSION_KEY);
+      const raw = localStorage.getItem(BASELINE_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as Record<string, AccountBaselineCached>;
-        const now = Date.now();
         Object.entries(parsed).forEach(([k, v]) => {
-          if (v && now - v.fetchedAt < CACHE_TTL_MS) {
+          if (v && now - v.fetchedAt < BASELINE_TTL_MS) {
             baselineCache.set(k, v);
           }
         });
@@ -132,19 +159,21 @@ function hydrateSessionCaches(): void {
 }
 
 function persistSessionCaches(): void {
+  const now = Date.now();
   try {
-    const now = Date.now();
     const periodObj: Record<string, PeriodInsightCached> = {};
     periodInsightCache.forEach((v, k) => {
       if (now - v.fetchedAt < CACHE_TTL_MS) periodObj[k] = v;
     });
     sessionStorage.setItem(PERIOD_SESSION_KEY, JSON.stringify(periodObj));
+  } catch {}
 
+  try {
     const baseObj: Record<string, AccountBaselineCached> = {};
     baselineCache.forEach((v, k) => {
-      if (now - v.fetchedAt < CACHE_TTL_MS) baseObj[k] = v;
+      if (now - v.fetchedAt < BASELINE_TTL_MS) baseObj[k] = v;
     });
-    sessionStorage.setItem(BASELINE_SESSION_KEY, JSON.stringify(baseObj));
+    localStorage.setItem(BASELINE_STORAGE_KEY, JSON.stringify(baseObj));
   } catch {}
 }
 
@@ -157,20 +186,22 @@ export function clearCarteiraCache(): void {
   invalidateClientConfigsFreshness();
   try {
     sessionStorage.removeItem(PERIOD_SESSION_KEY);
-    sessionStorage.removeItem(BASELINE_SESSION_KEY);
+  } catch {}
+  try {
+    localStorage.removeItem(BASELINE_STORAGE_KEY);
     const keysToRemove: string[] = [];
-    for (let i = 0; i < sessionStorage.length; i++) {
-      const k = sessionStorage.key(i);
-      if (k && k.startsWith(SNAPSHOT_SESSION_PREFIX)) {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(SNAPSHOT_STORAGE_PREFIX)) {
         keysToRemove.push(k);
       }
     }
-    keysToRemove.forEach(k => sessionStorage.removeItem(k));
+    keysToRemove.forEach(k => localStorage.removeItem(k));
   } catch {}
 }
 
 /**
- * Snapshot instantâneo (0ms) da Torre de Controle por seleção de contas + período.
+ * Snapshot instantâneo SWR (0ms) da Torre de Controle em localStorage por seleção de contas + período.
  */
 export function buildControlTowerSnapshotKey(
   accountIds: string[],
@@ -178,53 +209,67 @@ export function buildControlTowerSnapshotKey(
   endDate: string
 ): string {
   const sortedIds = [...accountIds].map(normalizeAccountId).sort();
-  // Hash leve djb2 para manter chave curta no sessionStorage mesmo com 90+ contas
   let hash = 5381;
   const joined = sortedIds.join(',');
   for (let i = 0; i < joined.length; i++) {
     hash = ((hash << 5) + hash) ^ joined.charCodeAt(i);
   }
-  return `${SNAPSHOT_SESSION_PREFIX}${sortedIds.length}_${(hash >>> 0).toString(36)}_${startDate}_${endDate}`;
+  return `${SNAPSHOT_STORAGE_PREFIX}${sortedIds.length}_${(hash >>> 0).toString(36)}_${startDate}_${endDate}`;
 }
 
-export function getControlTowerSnapshot(key: string): MetaAccountCarteiraItem[] | null {
+export interface ControlTowerSnapshotEntry {
+  items: MetaAccountCarteiraItem[];
+  savedAt: number;
+  isFresh: boolean;
+}
+
+export function getControlTowerSnapshotEntry(key: string): ControlTowerSnapshotEntry | null {
   try {
-    const raw = sessionStorage.getItem(key);
+    const raw = localStorage.getItem(key);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as { savedAt: number; items: MetaAccountCarteiraItem[] };
     if (!parsed || !Array.isArray(parsed.items)) return null;
-    if (Date.now() - parsed.savedAt >= CACHE_TTL_MS) {
-      sessionStorage.removeItem(key);
+    const age = Date.now() - parsed.savedAt;
+    if (age >= SNAPSHOT_STALE_TTL_MS) {
+      localStorage.removeItem(key);
       return null;
     }
-    return parsed.items;
+    return {
+      items: parsed.items,
+      savedAt: parsed.savedAt,
+      isFresh: age < SNAPSHOT_FRESH_TTL_MS
+    };
   } catch {
     return null;
   }
 }
 
+export function getControlTowerSnapshot(key: string): MetaAccountCarteiraItem[] | null {
+  return getControlTowerSnapshotEntry(key)?.items ?? null;
+}
+
 export function saveControlTowerSnapshot(key: string, items: MetaAccountCarteiraItem[]): void {
   try {
-    // Limita a no máximo 8 snapshots em sessionStorage para evitar estourar quota
+    // Limita a no máximo 6 snapshots recentes em localStorage para evitar estourar quota
     const snapshotKeys: Array<{ key: string; savedAt: number }> = [];
-    for (let i = 0; i < sessionStorage.length; i++) {
-      const k = sessionStorage.key(i);
-      if (k && k.startsWith(SNAPSHOT_SESSION_PREFIX) && k !== key) {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(SNAPSHOT_STORAGE_PREFIX) && k !== key) {
         try {
-          const parsed = JSON.parse(sessionStorage.getItem(k) || '{}');
+          const parsed = JSON.parse(localStorage.getItem(k) || '{}');
           snapshotKeys.push({ key: k, savedAt: Number(parsed?.savedAt) || 0 });
         } catch {
           snapshotKeys.push({ key: k, savedAt: 0 });
         }
       }
     }
-    if (snapshotKeys.length >= 8) {
+    if (snapshotKeys.length >= 6) {
       snapshotKeys.sort((a, b) => a.savedAt - b.savedAt);
-      snapshotKeys.slice(0, snapshotKeys.length - 7).forEach(entry => {
-        sessionStorage.removeItem(entry.key);
+      snapshotKeys.slice(0, snapshotKeys.length - 5).forEach(entry => {
+        localStorage.removeItem(entry.key);
       });
     }
-    sessionStorage.setItem(key, JSON.stringify({ savedAt: Date.now(), items }));
+    localStorage.setItem(key, JSON.stringify({ savedAt: Date.now(), items }));
   } catch {}
 }
 
@@ -248,7 +293,7 @@ function isMetaRateLimitError(err: any): boolean {
 }
 
 /**
- * Chamada GET resiliente à Meta Graph API com retry automático e backoff em caso de rate limit.
+ * Chamada GET resiliente à Meta Graph API via fetch nativo com retry automático e backoff em rate limit.
  */
 async function metaGetWithRetry(
   url: string,
@@ -259,8 +304,7 @@ async function metaGetWithRetry(
   let attempt = 0;
   while (true) {
     try {
-      const res = await axios.get(url, { params, timeout: timeoutMs });
-      return res.data;
+      return await metaFetchJson(url, params, timeoutMs);
     } catch (err: any) {
       if (attempt < maxRetries && isMetaRateLimitError(err)) {
         attempt++;
@@ -1243,7 +1287,153 @@ function countCalendarDaysInclusive(sinceIso: string, untilIso: string): number 
 }
 
 // ============================================================================
-// MOTOR PRINCIPAL DA TORRE DE CONTROLE (BATCH + CACHE + SAÚDE)
+// PARSERS COMPARTILHADOS (META BATCH API + FALLBACK INDIVIDUAL)
+// ============================================================================
+function parsePeriodCampaignRows(rawRows: any[]): { spend: number; campaignRows: CampaignInsightRow[] } {
+  const campaignRows: CampaignInsightRow[] = (Array.isArray(rawRows) ? rawRows : []).map((r: any) => ({
+    campaign_id: String(r.campaign_id || ''),
+    campaign_name: r.campaign_name || undefined,
+    objective: r.objective || undefined,
+    spend: parseFloat(r.spend || '0') || 0,
+    impressions: parseInt(r.impressions || '0', 10) || 0,
+    clicks: parseInt(r.clicks || '0', 10) || 0,
+    instagram_profile_follow: parseInt(r.instagram_profile_follow || '0', 10) || 0,
+    instagram_profile_visits: parseInt(r.instagram_profile_visits || '0', 10) || 0,
+    actions: Array.isArray(r.actions) ? r.actions : [],
+    conversions: Array.isArray(r.conversions) ? r.conversions : [],
+    cost_per_action_type: Array.isArray(r.cost_per_action_type) ? r.cost_per_action_type : []
+  }));
+
+  const spend = parseFloat(campaignRows.reduce((sum, r) => sum + (r.spend || 0), 0).toFixed(2));
+  return { spend, campaignRows };
+}
+
+function parseFreshAccountMetaPatch(rawMeta: any, acc: MetaAdAccount): Partial<MetaAdAccount> {
+  const payment = detectPaymentMethod(rawMeta);
+  return {
+    account_status: rawMeta.account_status ?? acc.account_status,
+    disable_reason:
+      typeof rawMeta.disable_reason === 'number' ? rawMeta.disable_reason : acc.disable_reason,
+    currency: rawMeta.currency || acc.currency || 'BRL',
+    timezone_name: rawMeta.timezone_name || acc.timezone_name || 'America/Sao_Paulo',
+    balance: rawMeta.balance !== undefined ? parseFloat(rawMeta.balance) / 100 : acc.balance,
+    amount_spent:
+      rawMeta.amount_spent !== undefined ? parseFloat(rawMeta.amount_spent) / 100 : acc.amount_spent,
+    spend_cap:
+      rawMeta.spend_cap !== undefined ? parseFloat(rawMeta.spend_cap) / 100 : acc.spend_cap,
+    is_prepay_account: payment.is_prepay_account,
+    is_hybrid_payment: payment.is_hybrid_payment,
+    funding_source: rawMeta.funding_source || acc.funding_source,
+    funding_source_details: rawMeta.funding_source_details || acc.funding_source_details,
+    detected_payment_method: payment.detected_payment_method,
+    payment_label: payment.payment_label,
+    meta_available_balance: payment.meta_available_balance,
+    business_id: rawMeta.business?.id || acc.business_id,
+    business_name: rawMeta.business?.name || acc.business_name
+  };
+}
+
+function parseDailyBaselineStats(
+  dailyRows: any[],
+  effectiveTodayStr: string,
+  todayStr: string
+): {
+  spendToday: number;
+  avgDailySpend7d: number;
+  activeDaysSpend7d: number;
+  daysWithSpend7d: number;
+} {
+  let sumPast7Days = 0;
+  let pastDaysWithSpend = 0;
+  let foundToday = 0;
+
+  for (const row of Array.isArray(dailyRows) ? dailyRows : []) {
+    const rowSpend = parseFloat(row.spend || '0') || 0;
+    if (row.date_start === effectiveTodayStr || row.date_start === todayStr) {
+      foundToday += rowSpend;
+    } else {
+      sumPast7Days += rowSpend;
+      if (rowSpend > 0) pastDaysWithSpend++;
+    }
+  }
+
+  const spendToday = parseFloat(foundToday.toFixed(2));
+  const daysWithSpend7d = pastDaysWithSpend;
+  let avgDailySpend7d = 0;
+  let activeDaysSpend7d = 0;
+
+  if (sumPast7Days > 0) {
+    avgDailySpend7d = parseFloat((sumPast7Days / 7).toFixed(2));
+    activeDaysSpend7d = parseFloat((sumPast7Days / Math.max(1, pastDaysWithSpend)).toFixed(2));
+  } else if (spendToday > 0) {
+    avgDailySpend7d = spendToday;
+    activeDaysSpend7d = spendToday;
+  }
+
+  return { spendToday, avgDailySpend7d, activeDaysSpend7d, daysWithSpend7d };
+}
+
+function parseCampaignsBaseline(campList: any[]): {
+  activeCampaignsCount: number;
+  activeDailyBudget: number;
+  campaignMetaMap: Record<string, CampaignMetaInfo>;
+} {
+  let activeCount = 0;
+  let activeCents = 0;
+  const nextMetaMap: Record<string, CampaignMetaInfo> = {};
+
+  (Array.isArray(campList) ? campList : []).forEach((c: any) => {
+    const isActive =
+      c.effective_status === 'ACTIVE' || (!c.effective_status && c.status === 'ACTIVE');
+    const adsetRows: any[] = Array.isArray(c.adsets?.data) ? c.adsets.data : [];
+
+    if (isActive) {
+      activeCount++;
+      const campBudget = c.daily_budget ? parseInt(c.daily_budget, 10) || 0 : 0;
+      if (campBudget > 0) {
+        activeCents += campBudget;
+      } else {
+        adsetRows.forEach((as: any) => {
+          if (as?.effective_status === 'ACTIVE' && as?.daily_budget) {
+            activeCents += parseInt(as.daily_budget, 10) || 0;
+          }
+        });
+      }
+    }
+
+    const optimizationGoals = Array.from(
+      new Set(
+        adsetRows
+          .map((as: any) => as?.optimization_goal)
+          .filter((v: any): v is string => Boolean(v))
+      )
+    );
+    const destinationTypes = Array.from(
+      new Set(
+        adsetRows
+          .map((as: any) => as?.destination_type)
+          .filter((v: any): v is string => Boolean(v))
+      )
+    );
+
+    if (c.id) {
+      nextMetaMap[String(c.id)] = {
+        objective: c.objective || undefined,
+        optimizationGoals,
+        destinationTypes
+      };
+    }
+  });
+
+  return {
+    activeCampaignsCount: activeCount,
+    activeDailyBudget: activeCents > 0 ? parseFloat((activeCents / 100).toFixed(2)) : 0,
+    campaignMetaMap: nextMetaMap
+  };
+}
+
+// ============================================================================
+// MOTOR PRINCIPAL DA TORRE DE CONTROLE (META BATCH API + FIELD EXPANSION + SWR)
 // ============================================================================
 export async function fetchCarteiraAccounts(
   config: MetaConfig,
@@ -1282,7 +1472,202 @@ export async function fetchCarteiraAccounts(
   const streamedItems: MetaAccountCarteiraItem[] = [];
   let lastStreamEmitAt = 0;
 
-  // 2. Processa todas as contas em lotes controlados (concorrência = 6, cache TTL 10 min, streaming progressivo)
+  // 1B. Pré-busca em lote via Meta Graph Batch API + Field Expansion (reduz 272 GETs -> ~9 POSTs!)
+  // Qualquer conta que falhar no lote (ex.: BM restrita ou conta gigante) cai automaticamente no fallback individual abaixo.
+  const nowBatch = Date.now();
+  interface PendingBatchAccount {
+    acc: MetaAdAccount;
+    normId: string;
+    actId: string;
+    token: string;
+    accountTz: string;
+    baseSince: string;
+    baseUntil: string;
+    todayStr: string;
+    periodCacheKey: string;
+    baselineCacheKey: string;
+    needsPeriod: boolean;
+    needsBase: boolean;
+  }
+
+  const pendingByToken = new Map<string, PendingBatchAccount[]>();
+  for (const acc of accounts) {
+    const normId = normalizeAccountId(acc.id);
+    const clientCfg = clientConfigsMap[normId];
+    const accountTz = acc.timezone_name || 'America/Sao_Paulo';
+    const { since: baseSince, until: baseUntil, todayStr } = getLast7DaysPlusTodayWindow(accountTz);
+    const token = resolveTokenForAccount(
+      {
+        id: normId,
+        business_id: clientCfg?.bm_id || acc.business_id,
+        token_source_bm_id: acc.token_source_bm_id
+      },
+      mainToken,
+      extraBms,
+      options?.accountTokenMap
+    );
+    if (!token) continue;
+
+    const periodCacheKey = `${normId}::${parsedRange.since}::${parsedRange.until}`;
+    const baselineCacheKey = `${normId}::${todayStr}`;
+
+    const pCached = !options?.forceRefresh ? periodInsightCache.get(periodCacheKey) : undefined;
+    const bCached = !options?.forceRefresh ? baselineCache.get(baselineCacheKey) : undefined;
+    const needsPeriod = !pCached || nowBatch - pCached.fetchedAt >= CACHE_TTL_MS;
+    const needsBase = !bCached || nowBatch - bCached.fetchedAt >= BASELINE_TTL_MS;
+
+    if (needsPeriod || needsBase) {
+      const list = pendingByToken.get(token) || [];
+      list.push({
+        acc,
+        normId,
+        actId: toActAccountId(normId),
+        token,
+        accountTz,
+        baseSince,
+        baseUntil,
+        todayStr,
+        periodCacheKey,
+        baselineCacheKey,
+        needsPeriod,
+        needsBase
+      });
+      pendingByToken.set(token, list);
+    }
+  }
+
+  if (pendingByToken.size > 0) {
+    anyNetworkCall = true;
+    const encodedTimeRange = encodeURIComponent(dateParams.time_range);
+    const encodedPeriodFields = encodeURIComponent(PERIOD_INSIGHTS_FIELDS);
+
+    interface BatchChunkJob {
+      token: string;
+      entries: PendingBatchAccount[];
+      subRequests: MetaBatchSubRequest[];
+      mapping: Array<{ entry: PendingBatchAccount; kind: 'period' | 'baseline' }>;
+    }
+
+    const chunkJobs: BatchChunkJob[] = [];
+    for (const [token, list] of pendingByToken.entries()) {
+      let currentEntries: PendingBatchAccount[] = [];
+      let currentReqs: MetaBatchSubRequest[] = [];
+      let currentMap: Array<{ entry: PendingBatchAccount; kind: 'period' | 'baseline' }> = [];
+
+      for (const entry of list) {
+        const neededCalls = (entry.needsPeriod ? 1 : 0) + (entry.needsBase ? 1 : 0);
+        if (currentReqs.length > 0 && currentReqs.length + neededCalls > META_BATCH_MAX_SUBREQUESTS) {
+          chunkJobs.push({ token, entries: currentEntries, subRequests: currentReqs, mapping: currentMap });
+          currentEntries = [];
+          currentReqs = [];
+          currentMap = [];
+        }
+
+        currentEntries.push(entry);
+        if (entry.needsPeriod) {
+          currentReqs.push({
+            method: 'GET',
+            relative_url: `${entry.actId}/insights?level=campaign&limit=200&fields=${encodedPeriodFields}&time_range=${encodedTimeRange}`
+          });
+          currentMap.push({ entry, kind: 'period' });
+        }
+        if (entry.needsBase) {
+          const nestedFields = encodeURIComponent(
+            buildNestedBaselineFields(entry.baseSince, entry.baseUntil)
+          );
+          currentReqs.push({
+            method: 'GET',
+            relative_url: `${entry.actId}?fields=${nestedFields}`
+          });
+          currentMap.push({ entry, kind: 'baseline' });
+        }
+      }
+
+      if (currentReqs.length > 0) {
+        chunkJobs.push({ token, entries: currentEntries, subRequests: currentReqs, mapping: currentMap });
+      }
+    }
+
+    let batchDoneAccounts = 0;
+    const preCachedCount = totalAccounts - Array.from(pendingByToken.values()).reduce((s, l) => s + l.length, 0);
+
+    await runWithConcurrency(chunkJobs, META_BATCH_PARALLEL_WAVES, async job => {
+      try {
+        const responses = await metaBatchPost(job.token, job.subRequests, 20000);
+        const fetchedAt = Date.now();
+        const periodSpendByAcc = new Map<string, number>();
+
+        // 1º passo: grava todos os period insights com code 200
+        responses.forEach((resp, idx) => {
+          const mapItem = job.mapping[idx];
+          if (!mapItem || mapItem.kind !== 'period' || resp.code !== 200 || !resp.body) return;
+          const parsed = parsePeriodCampaignRows(resp.body?.data);
+          periodInsightCache.set(mapItem.entry.periodCacheKey, {
+            spend: parsed.spend,
+            campaignRows: parsed.campaignRows,
+            fetchedAt
+          });
+          periodSpendByAcc.set(mapItem.entry.normId, parsed.spend);
+        });
+
+        // 2º passo: grava todos os baselines (Field Expansion: Meta + Campaigns + 7d Daily) com code 200
+        responses.forEach((resp, idx) => {
+          const mapItem = job.mapping[idx];
+          if (!mapItem || mapItem.kind !== 'baseline' || resp.code !== 200 || !resp.body) return;
+          const rawMeta = resp.body;
+          const entry = mapItem.entry;
+          const freshMetaPatch = parseFreshAccountMetaPatch(rawMeta, entry.acc);
+          const effectiveTz = freshMetaPatch.timezone_name || entry.accountTz;
+          const effectiveTodayStr = getDateInAccountTimezone(new Date(), effectiveTz).dateStr;
+
+          const dailyStats = parseDailyBaselineStats(
+            rawMeta.insights?.data,
+            effectiveTodayStr,
+            entry.todayStr
+          );
+          let spendToday = dailyStats.spendToday;
+          const isPeriodTodayOnly =
+            parsedRange.since === entry.todayStr && parsedRange.until === entry.todayStr;
+          const periodSpend = periodSpendByAcc.get(entry.normId) ?? 0;
+          if (isPeriodTodayOnly && periodSpend > spendToday) {
+            spendToday = periodSpend;
+          }
+
+          const hasCampaignsField = Array.isArray(rawMeta.campaigns?.data);
+          const campStats = hasCampaignsField
+            ? parseCampaignsBaseline(rawMeta.campaigns.data)
+            : { activeCampaignsCount: 0, activeDailyBudget: 0, campaignMetaMap: {} };
+
+          baselineCache.set(entry.baselineCacheKey, {
+            spendToday,
+            avgDailySpend7d: dailyStats.avgDailySpend7d,
+            activeDaysSpend7d: dailyStats.activeDaysSpend7d,
+            daysWithSpend7d: dailyStats.daysWithSpend7d,
+            activeCampaignsCount: campStats.activeCampaignsCount,
+            activeDailyBudget: campStats.activeDailyBudget,
+            campaignsLoaded: hasCampaignsField,
+            campaignMetaMap: campStats.campaignMetaMap,
+            freshAccountMeta: freshMetaPatch,
+            fetchedAt
+          });
+        });
+
+        batchDoneAccounts += job.entries.length;
+        if (options?.onProgress) {
+          options.onProgress(
+            Math.min(totalAccounts, preCachedCount + batchDoneAccounts),
+            totalAccounts,
+            job.entries[job.entries.length - 1]?.acc?.name
+          );
+        }
+      } catch (batchErr) {
+        // Se o batch falhar (ex.: timeout/rede), todas as contas desse chunk caem no fallback individual resiliente abaixo
+        console.warn('⚠️ Meta Batch POST falhou, usando fallback individual resiliente:', batchErr);
+      }
+    });
+  }
+
+  // 2. Consolida todas as contas (cache hit instantâneo para quem passou no Batch; fallback individual apenas para exceções)
   const carteiraItems = await runWithConcurrency(
     accounts,
     BATCH_CONCURRENCY,
@@ -1308,13 +1693,13 @@ export async function fetchCarteiraAccounts(
       const baselineCacheKey = `${normId}::${todayStr}`;
       const now = Date.now();
 
-      let periodCached = !options?.forceRefresh ? periodInsightCache.get(periodCacheKey) : undefined;
+      let periodCached = periodInsightCache.get(periodCacheKey);
       if (periodCached && now - periodCached.fetchedAt >= CACHE_TTL_MS) {
         periodCached = undefined;
       }
 
-      let baseCached = !options?.forceRefresh ? baselineCache.get(baselineCacheKey) : undefined;
-      if (baseCached && now - baseCached.fetchedAt >= CACHE_TTL_MS) {
+      let baseCached = baselineCache.get(baselineCacheKey);
+      if (baseCached && now - baseCached.fetchedAt >= BASELINE_TTL_MS) {
         baseCached = undefined;
       }
 
@@ -1864,7 +2249,7 @@ export async function fetchCarteiraAccounts(
       });
 
       completedCount++;
-      if (options?.onProgress) {
+      if (options?.onProgress && (didNetworkFetch || completedCount === totalAccounts)) {
         options.onProgress(completedCount, totalAccounts, clientCfg?.display_name || effectiveAccount.name);
       }
 
@@ -1932,15 +2317,11 @@ export async function fetchCarteiraAccounts(
         sync_error: syncError
       };
 
-      // Streaming progressivo: exibe cards imediatamente conforme chegam da Meta API (incluindo itens já em cache)
+      // Streaming progressivo apenas para contas em fallback de rede (evita re-renders redundantes pós-Batch)
       streamedItems.push(builtItem);
-      if (options?.onPartialUpdate && anyNetworkCall) {
+      if (options?.onPartialUpdate && didNetworkFetch) {
         const nowEmit = Date.now();
-        if (
-          streamedItems.length <= 2 ||
-          nowEmit - lastStreamEmitAt >= 240 ||
-          completedCount === totalAccounts
-        ) {
+        if (nowEmit - lastStreamEmitAt >= 260 || completedCount === totalAccounts) {
           lastStreamEmitAt = nowEmit;
           options.onPartialUpdate(sortByHealthPriority(streamedItems));
         }

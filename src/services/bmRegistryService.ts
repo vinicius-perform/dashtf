@@ -1,6 +1,6 @@
 import { supabase } from '../lib/supabase';
 import { BmConnection } from '../types/meta';
-import { normalizeAccountId } from './metaDataEngine';
+import { normalizeAccountId } from './metaCore';
 
 const BM_REGISTRY_STORAGE_KEY = 'dashtf_bm_connections_v1';
 

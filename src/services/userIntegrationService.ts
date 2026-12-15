@@ -1,5 +1,5 @@
 import { supabase } from '../lib/supabase';
-import { ADMIN_META_TOKEN } from './metaDataEngine';
+import { ADMIN_META_TOKEN } from './metaCore';
 
 export interface MetaIntegrationRecord {
   meta_access_token: string;

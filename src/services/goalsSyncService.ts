@@ -1,6 +1,6 @@
 import { supabase } from '../lib/supabase';
 import { GoalsAccountAssignment, GoalsSyncRun, MetaAdAccount } from '../types/meta';
-import { normalizeAccountId } from './metaDataEngine';
+import { normalizeAccountId } from './metaCore';
 import { syncAgencyPortfolio } from './agencyPortfolioService';
 import { upsertClientConfig } from './clientConfigService';
 import { clearCarteiraCache } from './carteiraEngine';

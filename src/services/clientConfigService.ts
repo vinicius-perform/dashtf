@@ -1,6 +1,6 @@
 import { supabase } from '../lib/supabase';
 import { ClientHealthConfig, PaymentModeOverride } from '../types/meta';
-import { normalizeAccountId } from './metaDataEngine';
+import { normalizeAccountId } from './metaCore';
 import {
   clearPrepayOverride,
   getPrepayOverrides,
@@ -21,9 +21,8 @@ let inFlightConfigsPromise: Promise<Record<string, ClientHealthConfig>> | null =
 export function invalidateClientConfigsFreshness(): void {
   lastSupabaseConfigsFetchAt = 0;
   inFlightConfigsPromise = null;
-  lastDailySalesFetchAt = 0;
-  lastDailyGoalsLeadsFetchAt = 0;
-  inFlightGoalsLeadsPromise = null;
+  lastGoalsDailyBundleFetchAt = 0;
+  inFlightGoalsDailyBundlePromise = null;
 }
 
 /**
@@ -567,101 +566,91 @@ export interface DailySaleRecord {
   leads?: number | null;
 }
 
-let inMemoryDailySalesMap: Record<string, DailySaleRecord[]> | null = null;
-let lastDailySalesFetchAt = 0;
+interface GoalsDailyBundle {
+  salesByAccount: Record<string, DailySaleRecord[]>;
+  leadsByAccount: Record<string, Record<string, number>>;
+  savedAt: number;
+}
 
-let inMemoryDailyGoalsLeadsMap: Record<string, Record<string, number>> | null = null;
-let lastDailyGoalsLeadsFetchAt = 0;
-let inFlightGoalsLeadsPromise: Promise<Record<string, Record<string, number>>> | null = null;
+const GOALS_DAILY_STORAGE_KEY = 'dashtf_goals_daily_bundle_v1';
+const GOALS_DAILY_FRESH_TTL_MS = 5 * 60 * 1000; // 5 min fresh TTL (botão Atualizar limpa imediatamente)
 
-/**
- * Busca o histórico dia a dia de vendas/consultas do mês atual (`public.goals_daily_sales`)
- * extraído exclusivamente da aba Vendas do Dia do Goals, com paginação para superar o teto de 1.000 linhas do PostgREST.
- */
-export async function fetchMonthlyDailySalesMap(
-  force = false
-): Promise<Record<string, DailySaleRecord[]>> {
-  const now = Date.now();
-  if (!force && inMemoryDailySalesMap && now - lastDailySalesFetchAt < CLIENT_CONFIGS_FRESH_TTL_MS) {
-    return inMemoryDailySalesMap;
-  }
+let inMemoryGoalsDailyBundle: GoalsDailyBundle | null = null;
+let lastGoalsDailyBundleFetchAt = 0;
+let inFlightGoalsDailyBundlePromise: Promise<GoalsDailyBundle> | null = null;
 
-  const todayBr = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'America/Sao_Paulo',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit'
-  }).format(new Date());
-  const monthStart = `${todayBr.slice(0, 7)}-01`;
-
+function readLocalGoalsDailyBundle(): GoalsDailyBundle | null {
   try {
-    const grouped: Record<string, DailySaleRecord[]> = {};
-    const pageSize = 1000;
-    let offset = 0;
-    let loadedAny = false;
-
-    while (offset < 10000) {
-      const { data, error } = await supabase
-        .from('goals_daily_sales')
-        .select('account_id, sale_date, consultas, revenue')
-        .gte('sale_date', monthStart)
-        .order('sale_date', { ascending: true })
-        .order('account_id', { ascending: true })
-        .range(offset, offset + pageSize - 1);
-
-      if (error || !Array.isArray(data)) break;
-      loadedAny = true;
-
-      data.forEach((row: any) => {
-        const normId = normalizeAccountId(row.account_id);
-        if (!normId || !row.sale_date) return;
-        if (!grouped[normId]) grouped[normId] = [];
-        grouped[normId].push({
-          sale_date: String(row.sale_date).slice(0, 10),
-          consultas: Number(row.consultas) || 0,
-          revenue: Number(row.revenue) || 0
-        });
-      });
-
-      if (data.length < pageSize) break;
-      offset += pageSize;
+    const raw = localStorage.getItem(GOALS_DAILY_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as GoalsDailyBundle;
+    if (
+      parsed &&
+      typeof parsed.salesByAccount === 'object' &&
+      typeof parsed.leadsByAccount === 'object'
+    ) {
+      return parsed;
     }
+  } catch {}
+  return null;
+}
 
-    if (loadedAny) {
-      inMemoryDailySalesMap = grouped;
-      lastDailySalesFetchAt = Date.now();
-      return grouped;
-    }
-  } catch {
-    // Tabela ainda não criada no Supabase — degrada silenciosamente
-  }
-
-  return inMemoryDailySalesMap || {};
+function writeLocalGoalsDailyBundle(bundle: GoalsDailyBundle): void {
+  try {
+    localStorage.setItem(GOALS_DAILY_STORAGE_KEY, JSON.stringify(bundle));
+  } catch {}
 }
 
 /**
- * Busca os leads reais dia a dia vindos do Goals (`public.goals_daily_sales.leads` — Funil de Vendas por SDR)
- * para TODOS os clientes comerciais, paginando em blocos de 1.000 linhas (últimos 62 dias).
- * Retorna `{ [normalizedAccountId]: { 'YYYY-MM-DD': leadsCount } }`.
+ * Hidratação síncrona (0ms) do histórico mensal de vendas do Goals a partir do cache local.
  */
-export async function fetchDailyGoalsLeadsMap(
-  force = false
-): Promise<Record<string, Record<string, number>>> {
+export function getMonthlyDailySalesCacheSync(): Record<string, DailySaleRecord[]> {
+  if (inMemoryGoalsDailyBundle) return inMemoryGoalsDailyBundle.salesByAccount;
+  const local = readLocalGoalsDailyBundle();
+  if (local) {
+    inMemoryGoalsDailyBundle = local;
+    return local.salesByAccount;
+  }
+  return {};
+}
+
+/**
+ * Consulta UNIFICADA e paginada em `public.goals_daily_sales` (últimos 62 dias) que alimenta
+ * simultaneamente `Vendas do Dia` (mês atual) e `Leads reais do Funil SDR` (62 dias),
+ * eliminando consultas duplicadas à mesma tabela no boot da Torre de Controle.
+ */
+async function fetchGoalsDailyBundle(force = false): Promise<GoalsDailyBundle> {
   const now = Date.now();
-  if (
-    !force &&
-    inMemoryDailyGoalsLeadsMap &&
-    now - lastDailyGoalsLeadsFetchAt < CLIENT_CONFIGS_FRESH_TTL_MS
-  ) {
-    return inMemoryDailyGoalsLeadsMap;
+  if (!force) {
+    if (
+      inMemoryGoalsDailyBundle &&
+      now - lastGoalsDailyBundleFetchAt < GOALS_DAILY_FRESH_TTL_MS
+    ) {
+      return inMemoryGoalsDailyBundle;
+    }
+    if (!inMemoryGoalsDailyBundle) {
+      const local = readLocalGoalsDailyBundle();
+      if (local) {
+        inMemoryGoalsDailyBundle = local;
+        if (now - local.savedAt < GOALS_DAILY_FRESH_TTL_MS) {
+          lastGoalsDailyBundleFetchAt = local.savedAt;
+          return local;
+        }
+      }
+    }
+    if (inFlightGoalsDailyBundlePromise) {
+      return inFlightGoalsDailyBundlePromise;
+    }
   }
 
-  if (!force && inFlightGoalsLeadsPromise) {
-    return inFlightGoalsLeadsPromise;
-  }
-
-  const runFetch = async (): Promise<Record<string, Record<string, number>>> => {
-    const merged: Record<string, Record<string, number>> = {};
+  const runFetch = async (): Promise<GoalsDailyBundle> => {
+    const todayBr = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(new Date());
+    const monthStart = `${todayBr.slice(0, 7)}-01`;
 
     const startDate = new Date();
     startDate.setDate(startDate.getDate() - 62);
@@ -672,47 +661,124 @@ export async function fetchDailyGoalsLeadsMap(
       day: '2-digit'
     }).format(startDate);
 
+    const salesByAccount: Record<string, DailySaleRecord[]> = {};
+    const leadsByAccount: Record<string, Record<string, number>> = {};
+
     try {
       const pageSize = 1000;
       let offset = 0;
+      let loadedAny = false;
+      let selectWithoutLeads = false;
 
       while (offset < 15000) {
+        const cols = selectWithoutLeads
+          ? 'account_id, sale_date, consultas, revenue'
+          : 'account_id, sale_date, consultas, revenue, leads';
+
         const { data, error } = await supabase
           .from('goals_daily_sales')
-          .select('account_id, sale_date, leads')
+          .select(cols)
           .gte('sale_date', sinceIso)
-          .not('leads', 'is', null)
           .order('sale_date', { ascending: false })
           .order('account_id', { ascending: true })
           .range(offset, offset + pageSize - 1);
 
-        if (error || !Array.isArray(data)) break;
+        if (error) {
+          const errMsg = `${error.code || ''} ${error.message || ''}`;
+          if (
+            !selectWithoutLeads &&
+            (errMsg.includes('42703') || errMsg.includes('PGRST204') || errMsg.includes('leads'))
+          ) {
+            selectWithoutLeads = true;
+            continue;
+          }
+          break;
+        }
+
+        if (!Array.isArray(data)) break;
+        loadedAny = true;
 
         data.forEach((row: any) => {
           const normId = normalizeAccountId(row.account_id);
           const dateStr = row.sale_date ? String(row.sale_date).slice(0, 10) : '';
-          const leadsNum =
-            row.leads !== null && row.leads !== undefined ? Math.max(0, Math.round(Number(row.leads))) : NaN;
-          if (!normId || !dateStr || isNaN(leadsNum)) return;
-          if (!merged[normId]) merged[normId] = {};
-          merged[normId][dateStr] = leadsNum;
+          if (!normId || !dateStr) return;
+
+          if (dateStr >= monthStart) {
+            if (!salesByAccount[normId]) salesByAccount[normId] = [];
+            salesByAccount[normId].push({
+              sale_date: dateStr,
+              consultas: Number(row.consultas) || 0,
+              revenue: Number(row.revenue) || 0
+            });
+          }
+
+          if (row.leads !== null && row.leads !== undefined) {
+            const leadsNum = Math.max(0, Math.round(Number(row.leads)));
+            if (!isNaN(leadsNum)) {
+              if (!leadsByAccount[normId]) leadsByAccount[normId] = {};
+              leadsByAccount[normId][dateStr] = leadsNum;
+            }
+          }
         });
 
         if (data.length < pageSize) break;
         offset += pageSize;
       }
+
+      if (loadedAny) {
+        // Mantém salesByAccount ordenado cronologicamente por data para tooltips limpos
+        Object.values(salesByAccount).forEach(list => {
+          list.sort((a, b) => a.sale_date.localeCompare(b.sale_date));
+        });
+
+        const bundle: GoalsDailyBundle = {
+          salesByAccount,
+          leadsByAccount,
+          savedAt: Date.now()
+        };
+        inMemoryGoalsDailyBundle = bundle;
+        lastGoalsDailyBundleFetchAt = bundle.savedAt;
+        writeLocalGoalsDailyBundle(bundle);
+        return bundle;
+      }
     } catch {
-      // Coluna `leads` ou tabela indisponível — degrada silenciosamente para Meta Ads
+      // Tabela indisponível — degrada silenciosamente
     }
 
-    inMemoryDailyGoalsLeadsMap = merged;
-    lastDailyGoalsLeadsFetchAt = Date.now();
-    return merged;
+    return (
+      inMemoryGoalsDailyBundle || {
+        salesByAccount: {},
+        leadsByAccount: {},
+        savedAt: Date.now()
+      }
+    );
   };
 
-  inFlightGoalsLeadsPromise = runFetch().finally(() => {
-    inFlightGoalsLeadsPromise = null;
+  inFlightGoalsDailyBundlePromise = runFetch().finally(() => {
+    inFlightGoalsDailyBundlePromise = null;
   });
 
-  return inFlightGoalsLeadsPromise;
+  return inFlightGoalsDailyBundlePromise;
+}
+
+/**
+ * Busca o histórico dia a dia de vendas/consultas do mês atual (`public.goals_daily_sales`),
+ * reaproveitando a consulta unificada com leads (zero chamadas duplicadas).
+ */
+export async function fetchMonthlyDailySalesMap(
+  force = false
+): Promise<Record<string, DailySaleRecord[]>> {
+  const bundle = await fetchGoalsDailyBundle(force);
+  return bundle.salesByAccount;
+}
+
+/**
+ * Busca os leads reais dia a dia vindos do Goals (`public.goals_daily_sales.leads` — Funil de Vendas por SDR)
+ * para TODOS os clientes comerciais (últimos 62 dias), reaproveitando a consulta unificada.
+ */
+export async function fetchDailyGoalsLeadsMap(
+  force = false
+): Promise<Record<string, Record<string, number>>> {
+  const bundle = await fetchGoalsDailyBundle(force);
+  return bundle.leadsByAccount;
 }

@@ -12,6 +12,7 @@ interface SidebarProps {
   onLogout?: () => void;
   isCollapsed?: boolean;
   onToggleCollapse?: () => void;
+  onPrefetchIntegrations?: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = React.memo(({
@@ -19,7 +20,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   setActiveTab,
   onLogout,
   isCollapsed = false,
-  onToggleCollapse
+  onToggleCollapse,
+  onPrefetchIntegrations
 }) => {
   return (
     <aside
@@ -76,6 +78,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           <button
             type="button"
             onClick={() => setActiveTab('integracoes')}
+            onMouseEnter={onPrefetchIntegrations}
+            onFocus={onPrefetchIntegrations}
             title={isCollapsed ? 'BMs & Clientes' : undefined}
             className={`w-full flex items-center ${
               isCollapsed ? 'justify-center p-3' : 'gap-3 px-3 py-2.5'

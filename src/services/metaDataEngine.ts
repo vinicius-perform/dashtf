@@ -14,10 +14,33 @@ import {
   BmConnection,
   MetaSyncDiagnostics
 } from '../types/meta';
+import {
+  ADMIN_META_TOKEN,
+  GRAPH_API_BASE,
+  DEFAULT_API_VERSION,
+  normalizeAccountId,
+  toActAccountId,
+  getSavedMetaConfig,
+  saveMetaConfig,
+  buildDateParams,
+  parseAvailableBalanceFromDisplayString,
+  detectPaymentMethod,
+  getAccountStatusInfo
+} from './metaCore';
 
-export const ADMIN_META_TOKEN = 'EAAUCHCxqlm4BSXktFRiKzq7w1aa9ZC8iZApYGfhQNAdvWAdI48pJ7NWdN9xHHb9C38XuKd6qZBEN74fjlZBqRJE3vd7VPGtUXSMAAoLfVaT3R6DiehWmRuZCRcjefmDslZBfWOZB9uuMrHxWHqe99dMWsIn1zRVOLlAx8mJ6B2YUfoSsCfNL85EpZBZBMLWZBqrwZDZD';
-export const GRAPH_API_BASE = 'https://graph.facebook.com/v19.0';
-export const DEFAULT_API_VERSION = 'v19.0';
+export {
+  ADMIN_META_TOKEN,
+  GRAPH_API_BASE,
+  DEFAULT_API_VERSION,
+  normalizeAccountId,
+  toActAccountId,
+  getSavedMetaConfig,
+  saveMetaConfig,
+  buildDateParams,
+  parseAvailableBalanceFromDisplayString,
+  detectPaymentMethod,
+  getAccountStatusInfo
+};
 
 const AD_ACCOUNT_CORE_FIELDS =
   'id,name,account_id,account_status,disable_reason,currency,timezone_name,balance,amount_spent,spend_cap,is_prepay_account,min_daily_budget,funding_source,funding_source_details{id,display_string,type}';
@@ -27,266 +50,6 @@ const AD_ACCOUNT_MINIMAL_FIELDS =
   'id,name,account_id,account_status,currency,timezone_name,is_prepay_account';
 const AD_ACCOUNT_WITH_BUSINESS_FIELDS = `${AD_ACCOUNT_CORE_FIELDS},business{id,name}`;
 const AD_ACCOUNT_LEGACY_WITH_BUSINESS_FIELDS = `${AD_ACCOUNT_LEGACY_FIELDS},business{id,name}`;
-
-/**
- * Extrai saldo disponível numérico de funding_source_details.display_string
- * (ex.: "Valor disponível (R$ 1.234,56)", "Available balance (R$450.00)", "Saldo: R$ 890,50").
- * Retorna null se a string não indicar saldo pré-pago disponível (evita capturar finais de cartão).
- */
-export function parseAvailableBalanceFromDisplayString(
-  displayString?: string | null,
-  allowWithoutBalanceHint = false
-): number | null {
-  if (!displayString || typeof displayString !== 'string') return null;
-  // Normaliza espaço não quebrável (\u00A0) usado pela Meta em "R$424,85\u00A0BRL"
-  const text = displayString.replace(/\u00A0/g, ' ').trim();
-  if (!text) return null;
-
-  const hasBalanceHint =
-    /dispon[ií]vel|available|saldo|balance|fundos|prepaid|pr[ée]-pago|restante|pix|boleto|payu|pagseguro|mercado pago/i.test(
-      text
-    );
-  if (!allowWithoutBalanceHint && !hasBalanceHint) return null;
-
-  // Prioriza valores precedidos por símbolo monetário ou dentro de parênteses
-  const match =
-    text.match(/(?:R\$|US\$|\$|BRL|USD)\s*([\d.,]+)/i) ||
-    text.match(/\(\s*(?:R\$|US\$|\$)?\s*([\d.,]+)\s*(?:BRL|USD)?\s*\)/i);
-
-  if (!match || !match[1]) return null;
-  const rawNum = match[1].trim();
-
-  // Converte formatos BR (1.234,56) e US (1,234.56)
-  let normalized = rawNum;
-  const lastComma = rawNum.lastIndexOf(',');
-  const lastDot = rawNum.lastIndexOf('.');
-
-  if (lastComma > -1 && lastDot > -1) {
-    if (lastComma > lastDot) {
-      // BR: 1.234,56
-      normalized = rawNum.replace(/\./g, '').replace(',', '.');
-    } else {
-      // US: 1,234.56
-      normalized = rawNum.replace(/,/g, '');
-    }
-  } else if (lastComma > -1) {
-    const decimals = rawNum.length - lastComma - 1;
-    normalized = decimals === 1 || decimals === 2 ? rawNum.replace(',', '.') : rawNum.replace(/,/g, '');
-  } else if (lastDot > -1) {
-    const decimals = rawNum.length - lastDot - 1;
-    normalized = decimals === 1 || decimals === 2 ? rawNum : rawNum.replace(/\./g, '');
-  }
-
-  const parsed = parseFloat(normalized);
-  return !isNaN(parsed) && parsed >= 0 ? parseFloat(parsed.toFixed(2)) : null;
-}
-
-/**
- * Detecta automaticamente a forma de pagamento da conta na Meta Graph API:
- * Pós-pago (Cartão de Crédito / PayPal / Fatura) vs. Pré-pago (PIX / Boleto / Fundos Pré-pagos).
- *
- * Referência oficial de `funding_source_details.type` na Meta Marketing API:
- * - 1: CREDIT_CARD (Pós-pago)
- * - 4: FACEBOOK_EXTENDED_CREDIT / Linha de crédito (Pós-pago)
- * - 6: INVOICE / Fatura (Pós-pago)
- * - 12: PAYPAL_TOKEN (Pós-pago)
- * - 13: PAYPAL_BILLING_AGREEMENT (Pós-pago)
- * - 15: EXTERNAL_DEPOSIT (Pré-pago)
- * - 17: DIRECT_DEBIT (Pós-pago)
- * - 20: STORED_BALANCE / Fundos pré-pagos / PIX / Boleto (Pré-pago)
- */
-export function detectPaymentMethod(rawAccount: {
-  is_prepay_account?: boolean | null;
-  funding_source?: string | null;
-  funding_source_details?: MetaFundingSourceDetails | null;
-}): {
-  detected_payment_method: DetectedPaymentMethod;
-  is_prepay_account: boolean;
-  is_hybrid_payment: boolean;
-  payment_label: string;
-  meta_available_balance: number | null;
-} {
-  const details = rawAccount?.funding_source_details || undefined;
-  const display = (details?.display_string || '').replace(/\u00A0/g, ' ').trim();
-  const type = typeof details?.type === 'number' ? details.type : undefined;
-
-  const hasPrepayKeywords =
-    /pr[ée]-pago|prepay|prepaid|boleto|pix|saldo|valor dispon[ií]vel|available balance|manual|fundos|payu|pagseguro|mercado pago/i.test(
-      display
-    );
-  const hasCardKeywords =
-    /visa|mastercard|master\s*card|amex|american express|elo|hipercard|discover|diners|cart[ãa]o|card|cr[ée]dito|credit|paypal|fatura|invoice|credit line|linha de cr[ée]dito|d[ée]bito autom[áa]tico/i.test(
-      display
-    );
-
-  // 1. Pré-pago ou carteira de saldo (type 20 = Stored Balance, 15 = Depósito, 21 = PIX/Carteira local, ou string pré-paga sem cartão)
-  if (type === 20 || type === 15 || type === 21 || (hasPrepayKeywords && !hasCardKeywords)) {
-    const metaAvailableBalance = parseAvailableBalanceFromDisplayString(
-      display,
-      type === 20 || type === 15 || type === 21
-    );
-
-    // Conta Híbrida / Pós-paga com carteira pré-paga secundária (is_prepay_account === false na Meta):
-    // - Se o saldo pré-pago está zerado (R$ 0) ou ausente, ela está operando 100% no Cartão (Pós-pago)!
-    // - Se o saldo pré-pago é positivo (> R$ 0), mostra "Híbrido (Saldo + Cartão)" sem disparar alerta crítico ao zerar.
-    if (rawAccount?.is_prepay_account === false) {
-      if (metaAvailableBalance !== null && metaAvailableBalance > 0) {
-        return {
-          detected_payment_method: 'PREPAY',
-          is_prepay_account: true,
-          is_hybrid_payment: true,
-          payment_label: 'Híbrido (Saldo + Cartão)',
-          meta_available_balance: metaAvailableBalance
-        };
-      }
-      return {
-        detected_payment_method: 'POSTPAY',
-        is_prepay_account: false,
-        is_hybrid_payment: false,
-        payment_label: 'Pós-pago (Cartão)',
-        meta_available_balance: null
-      };
-    }
-
-    let label = 'Pré-pago (PIX / Boleto)';
-    if (/pix/i.test(display) && /boleto/i.test(display)) {
-      label = 'Pré-pago (PIX / Boleto)';
-    } else if (/pix/i.test(display) || type === 21) {
-      label = 'Pré-pago (PIX)';
-    } else if (/boleto/i.test(display)) {
-      label = 'Pré-pago (Boleto)';
-    } else if (/saldo|dispon[ií]vel|available balance|fundos/i.test(display) || type === 20) {
-      label = 'Pré-pago (Saldo)';
-    }
-
-    return {
-      detected_payment_method: 'PREPAY',
-      is_prepay_account: true,
-      is_hybrid_payment: false,
-      payment_label: label,
-      meta_available_balance: metaAvailableBalance
-    };
-  }
-
-  // 2. Pós-pago / Cartão / PayPal / Linha de Crédito / Fatura / Débito direto
-  // Tem prioridade sobre a flag legada `is_prepay_account` quando a fonte ativa na Meta é explicitamente cartão/fatura!
-  if (
-    type === 1 ||
-    type === 4 ||
-    type === 6 ||
-    type === 12 ||
-    type === 13 ||
-    type === 17 ||
-    hasCardKeywords
-  ) {
-    let label = 'Pós-pago (Cartão)';
-    if (/paypal/i.test(display) || type === 12 || type === 13) {
-      label = 'Pós-pago (PayPal)';
-    } else if (
-      /linha de cr[ée]dito|credit line|fatura|invoice/i.test(display) ||
-      type === 4 ||
-      type === 6
-    ) {
-      label = 'Pós-pago (Fatura)';
-    } else if (type === 17 || /d[ée]bito autom[áa]tico|direct debit/i.test(display)) {
-      label = 'Pós-pago (Débito)';
-    } else {
-      const brandMatch = display.match(/(Visa|Mastercard|Master\s*Card|Amex|American Express|Elo|Hipercard)/i);
-      const last4Match = display.match(/(\d{4})\b/);
-      if (brandMatch && last4Match) {
-        label = `Cartão ${brandMatch[1]} ••${last4Match[1]}`;
-      } else if (brandMatch) {
-        label = `Cartão ${brandMatch[1]}`;
-      } else if (last4Match) {
-        label = `Cartão ••${last4Match[1]}`;
-      }
-    }
-
-    return {
-      detected_payment_method: 'POSTPAY',
-      is_prepay_account: false,
-      is_hybrid_payment: false,
-      payment_label: label,
-      meta_available_balance: null
-    };
-  }
-
-  // 3. Fallback quando a BM não retornou funding_source_details: usa a flag booleana nativa da Meta
-  if (rawAccount?.is_prepay_account === true) {
-    return {
-      detected_payment_method: 'PREPAY',
-      is_prepay_account: true,
-      is_hybrid_payment: false,
-      payment_label: 'Pré-pago (PIX / Boleto)',
-      meta_available_balance: null
-    };
-  }
-
-  if (rawAccount?.is_prepay_account === false) {
-    return {
-      detected_payment_method: 'POSTPAY',
-      is_prepay_account: false,
-      is_hybrid_payment: false,
-      payment_label: 'Pós-pago (Cartão)',
-      meta_available_balance: null
-    };
-  }
-
-  return {
-    detected_payment_method: 'UNKNOWN',
-    is_prepay_account: false,
-    is_hybrid_payment: false,
-    payment_label: 'Não identificado',
-    meta_available_balance: null
-  };
-}
-
-/**
- * Traduz account_status e disable_reason da Meta Graph API para rótulo legível e severidade.
- */
-export function getAccountStatusInfo(
-  accountStatus?: number,
-  disableReason?: number
-): { label: string; severity: 'OK' | 'ATENCAO' | 'CRITICO'; disableReasonLabel?: string } {
-  const disableReasonMap: Record<number, string> = {
-    1: 'Violação de políticas da Meta',
-    2: 'Restrição de segurança / IP',
-    3: 'Pagamento recusado / risco financeiro',
-    4: 'Conta em revisão / carência',
-    5: 'Conta encerrada por inatividade',
-    6: 'Revisão comercial pendente',
-    7: 'Limite de segurança atingido',
-    8: 'Conta pessoal restrita'
-  };
-
-  const disableReasonLabel =
-    disableReason && disableReason > 0 ? disableReasonMap[disableReason] || `Motivo #${disableReason}` : undefined;
-
-  switch (accountStatus) {
-    case 1:
-      return { label: 'Ativa', severity: 'OK', disableReasonLabel };
-    case 2:
-      return { label: 'Desativada', severity: 'CRITICO', disableReasonLabel };
-    case 3:
-      return { label: 'Pagamento pendente', severity: 'CRITICO', disableReasonLabel };
-    case 7:
-      return { label: 'Em revisão de risco', severity: 'ATENCAO', disableReasonLabel };
-    case 8:
-      return { label: 'Liquidação pendente', severity: 'ATENCAO', disableReasonLabel };
-    case 9:
-      return { label: 'Em carência', severity: 'ATENCAO', disableReasonLabel };
-    case 100:
-      return { label: 'Encerramento pendente', severity: 'CRITICO', disableReasonLabel };
-    case 101:
-      return { label: 'Encerrada', severity: 'CRITICO', disableReasonLabel };
-    case 201:
-      return { label: 'Ativa (restrita)', severity: 'ATENCAO', disableReasonLabel };
-    case 202:
-      return { label: 'Desativada temporariamente', severity: 'CRITICO', disableReasonLabel };
-    default:
-      return { label: accountStatus ? `Status ${accountStatus}` : 'Desconhecido', severity: 'ATENCAO', disableReasonLabel };
-  }
-}
 
 function mapRawMetaAdAccount(
   acc: any,
@@ -426,18 +189,6 @@ export async function inspectMetaToken(token: string): Promise<{
   return { id, name, grantedPermissions, error };
 }
 
-// ID Normalization Helpers
-export function normalizeAccountId(id: string): string {
-  if (!id) return '';
-  return id.trim().replace(/^act_/, '');
-}
-
-export function toActAccountId(id: string): string {
-  if (!id) return '';
-  const clean = normalizeAccountId(id);
-  return `act_${clean}`;
-}
-
 // In-Memory Storage for Raw API Audit & Lineage Traceability
 const rawAuditStore = new Map<string, { raw: any; lineage: DataLineage }>();
 
@@ -447,22 +198,6 @@ export function getRawAuditRecord(recordId: string) {
 
 export function getAllRawAuditRecords() {
   return Array.from(rawAuditStore.entries()).map(([id, val]) => ({ id, ...val }));
-}
-
-// Default Meta Config Initializer (Cloud Sync Token is loaded dynamically from Supabase user_integrations)
-export function getSavedMetaConfig(): MetaConfig {
-  return {
-    accessToken: '',
-    businessManagerId: '1098475893049001',
-    businessManagerName: 'FazendoAcontecer',
-    selectedAccountId: '1115861513053539',
-    accountName: 'CA02 - FA',
-    currency: 'BRL',
-    isConnected: false,
-    lastSyncedAt: new Date().toISOString(),
-    lastValidationAt: new Date().toISOString(),
-    apiVersion: DEFAULT_API_VERSION
-  };
 }
 
 export const BM_ACCOUNTS_DICTIONARY: Record<string, MetaAdAccount[]> = {
@@ -500,10 +235,6 @@ export function validateBMAndAccountRelationship(
   }
 
   return { valid: true };
-}
-
-export function saveMetaConfig(config: MetaConfig): void {
-  // Token state persistence is managed in Supabase user_integrations table.
 }
 
 // On-Demand Discovery: Fetch Business Managers
@@ -1018,24 +749,6 @@ export async function fetchSingleAdAccount(token: string, rawAccountId: string):
   }
 
   return null;
-}
-
-// Date Range Parameter Builder (Enforces exact time_range, NO date_preset parameter allowed!)
-export function buildDateParams(dateRange?: any): Record<string, string> {
-  const params: Record<string, string> = {};
-  
-  let since = dateRange?.startDate;
-  let until = dateRange?.endDate;
-
-  if (!since || !until) {
-    const todayStr = new Date().toISOString().split('T')[0];
-    since = todayStr;
-    until = todayStr;
-  }
-
-  // Strictly enforce explicit time_range parameter
-  params.time_range = JSON.stringify({ since, until });
-  return params;
 }
 
 // Strict Lead Action Extractor (Prevents Ghost Leads from secondary actions and isolates lead events)
