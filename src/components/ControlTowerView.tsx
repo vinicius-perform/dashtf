@@ -1079,17 +1079,21 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
                       )}
                     </div>
 
-                    {/* Bloco 2: Leads & CPL (somente campanhas de conversão) */}
+                    {/* Bloco 2: Leads & CPL (somente campanhas de conversão: Leads + Leads/Contatos no site + Conversas) */}
                     <div
                       className="bg-zinc-50 border border-zinc-100 rounded-xl p-2.5"
                       title={
                         (item.conversion_spend ?? 0) > 0
-                          ? `CPL exclusivo de campanhas de conversão: ${formatCurrency(item.conversion_spend)} ÷ ${item.resultsCount} resultado(s)${
+                          ? `CPL exclusivo de campanhas de conversão: ${formatCurrency(item.conversion_spend)} ÷ ${formatNumber(item.resultsCount)} resultado(s)${
+                              (item.leads ?? 0) > 0 && item.conversas > 0
+                                ? ` (${formatNumber(item.leads ?? 0)} leads/contatos + ${formatNumber(item.conversas)} conv.)`
+                                : ''
+                            }${
                               (item.profile_traffic_spend ?? 0) > 0
                                 ? ` • Exclui ${formatCurrency(item.profile_traffic_spend)} de visitas ao perfil/tráfego`
                                 : ''
                             }`
-                          : 'CPL calculado somente sobre campanhas de conversão (leads/mensagens/vendas)'
+                          : 'CPL calculado somente sobre campanhas de conversão (leads, contatos no site e conversas iniciadas)'
                       }
                     >
                       <div className="flex items-center justify-between gap-1">

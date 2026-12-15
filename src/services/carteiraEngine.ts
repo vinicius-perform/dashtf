@@ -43,9 +43,9 @@ const WORKER_PACE_MS = 30; // Espaçamento suave apenas após chamadas reais à 
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutos de TTL (botão Atualizar limpa imediatamente)
 
 const SPEND_CACHE_KEY = 'dashtf_carteira_spend_cache';
-const PERIOD_SESSION_KEY = 'dashtf_carteira_period_cache_v5';
+const PERIOD_SESSION_KEY = 'dashtf_carteira_period_cache_v6';
 const BASELINE_SESSION_KEY = 'dashtf_carteira_baseline_cache_v5';
-const SNAPSHOT_SESSION_PREFIX = 'dashtf_ct_snapshot_v2_';
+const SNAPSHOT_SESSION_PREFIX = 'dashtf_ct_snapshot_v3_';
 
 export interface FetchCarteiraOptions {
   forceRefresh?: boolean;
@@ -66,6 +66,7 @@ interface CampaignInsightRow {
   instagram_profile_follow?: number;
   instagram_profile_visits?: number;
   actions: any[];
+  conversions?: any[];
   cost_per_action_type: any[];
 }
 
@@ -405,46 +406,118 @@ function getActionMap(actions: any[] = []): Map<string, number> {
   return map;
 }
 
+const LEAD_CUSTOM_EVENT_REGEX =
+  /lead|contato|contact|whats|wpp|form|cadastr|agend|reuni|or[çc]ament|solicita|capt|diagnost/i;
+
 /**
- * Extrai Leads, Conversas, Visitas e Seguidores sem dupla contagem de eventos agregadores (rollups) da Meta.
+ * Extrai Leads (site, formulário e Meta), Contatos no site (`conversions.contact_total` / `contact_website`),
+ * Conversas iniciadas, Visitas e Seguidores sem dupla contagem de eventos agregadores (rollups) da Meta.
  */
-export function extractConsolidatedMetrics(actions: any[] = []): {
+export function extractConsolidatedMetrics(
+  actions: any[] = [],
+  conversions: any[] = []
+): {
   totalLeads: number;
+  totalStandardLeads: number;
+  totalContacts: number;
   totalConversas: number;
   totalVisitas: number;
   followersGained: number;
   followerActionType: string | null;
 } {
   const map = getActionMap(actions);
+  const convMap = getActionMap(conversions);
 
-  // 1. Leads: se o rollup oficial 'lead' existir, usa-o para evitar somar duplicado com sub-eventos
-  let totalLeads = 0;
-  if (map.has('lead')) {
-    totalLeads = Math.round(map.get('lead') || 0);
+  const getMetric = (key: string): number =>
+    Math.round(Math.max(map.get(key) || 0, convMap.get(key) || 0));
+
+  // 1A. Leads padrão (Leads do site / Pixel + Leads da Meta / Formulário Instantâneo) sem dupla contagem do rollup 'lead'
+  let totalStandardLeads = 0;
+  const rollupLead = Math.max(getMetric('lead'), getMetric('omni_lead'));
+  const pixelSiteLeads = getMetric('offsite_conversion.fb_pixel_lead');
+  const formMetaLeads = Math.max(
+    getMetric('onsite_conversion.lead_grouped'),
+    getMetric('leadgen_grouped'),
+    getMetric('onsite_conversion.lead')
+  );
+
+  if (rollupLead > 0) {
+    totalStandardLeads = Math.max(rollupLead, pixelSiteLeads);
+  } else if (pixelSiteLeads > 0 || formMetaLeads > 0) {
+    totalStandardLeads = pixelSiteLeads + formMetaLeads;
   } else {
-    const leadFallbackKeys = [
-      'onsite_conversion.lead_grouped',
-      'leadgen_grouped',
-      'onsite_conversion.lead',
-      'onsite_web_lead',
-      'offsite_conversion.fb_pixel_lead'
-    ];
-    for (const k of leadFallbackKeys) {
-      if (map.has(k)) {
-        totalLeads += Math.round(map.get(k) || 0);
-      }
-    }
-    // Custom conversions de lead quando não há eventos padrão
-    if (totalLeads === 0) {
+    totalStandardLeads = getMetric('onsite_web_lead');
+  }
+
+  // 1B. Contatos no site / Contatos totais (Meta retorna `contact_total` e `contact_website` dentro do campo `conversions`!)
+  let totalContacts = 0;
+  const contactRollup = Math.max(
+    getMetric('contact_total'),
+    getMetric('contact'),
+    getMetric('omni_contact')
+  );
+  if (contactRollup > 0) {
+    totalContacts = contactRollup;
+  } else {
+    const contactSite = Math.max(
+      getMetric('contact_website'),
+      getMetric('offsite_conversion.fb_pixel_contact'),
+      getMetric('onsite_web_contact')
+    );
+    const contactApp = getMetric('contact_mobile_app');
+    const contactOffline = getMetric('contact_offline');
+    totalContacts = contactSite + contactApp + contactOffline;
+  }
+
+  // 1C. Eventos complementares de captação no site (Agendamentos, Solicitações, Cadastros e Conversões Personalizadas de Lead)
+  // Usados apenas quando a campanha não disparou `lead` nem `contact`, evitando dupla contagem no mesmo funil.
+  let totalFallbackLeadEvents = 0;
+  if (totalStandardLeads === 0 && totalContacts === 0) {
+    const scheduleCount =
+      getMetric('schedule_total') ||
+      Math.max(getMetric('schedule_website'), getMetric('offsite_conversion.fb_pixel_schedule'));
+    const submitAppCount =
+      getMetric('submit_application_total') ||
+      Math.max(
+        getMetric('submit_application_website'),
+        getMetric('offsite_conversion.fb_pixel_submit_application')
+      );
+    const registrationCount = Math.max(
+      getMetric('complete_registration'),
+      getMetric('omni_complete_registration'),
+      getMetric('offsite_conversion.fb_pixel_complete_registration')
+    );
+
+    totalFallbackLeadEvents = scheduleCount + submitAppCount + registrationCount;
+
+    if (totalFallbackLeadEvents === 0) {
+      // Custom conversions configuradas no Gerenciador (offsite_conversion.custom.<id>)
+      let customIdLeads = 0;
       map.forEach((val, key) => {
         if (key.startsWith('offsite_conversion.custom.')) {
-          totalLeads += Math.round(val);
+          customIdLeads += Math.round(val);
         }
       });
+
+      if (customIdLeads > 0) {
+        totalFallbackLeadEvents = customIdLeads;
+      } else {
+        // Eventos personalizados de pixel nomeados em `conversions` com intenção explícita de lead/contato/agendamento
+        convMap.forEach((val, key) => {
+          if (key.startsWith('offsite_conversion.fb_pixel_custom.')) {
+            const eventLabel = key.slice('offsite_conversion.fb_pixel_custom.'.length);
+            if (LEAD_CUSTOM_EVENT_REGEX.test(eventLabel)) {
+              totalFallbackLeadEvents += Math.round(val);
+            }
+          }
+        });
+      }
     }
   }
 
-  // 2. Conversas por Mensagem: prioriza o evento padrão do Gerenciador sem somar sobreposições
+  const totalLeads = totalStandardLeads + totalContacts + totalFallbackLeadEvents;
+
+  // 2. Conversas por Mensagem iniciadas: prioriza o evento padrão do Gerenciador sem somar sobreposições
   let totalConversas = 0;
   if (map.has('onsite_conversion.messaging_conversation_started_7d')) {
     totalConversas = Math.round(map.get('onsite_conversion.messaging_conversation_started_7d') || 0);
@@ -492,6 +565,8 @@ export function extractConsolidatedMetrics(actions: any[] = []): {
 
   return {
     totalLeads,
+    totalStandardLeads,
+    totalContacts,
     totalConversas,
     totalVisitas,
     followersGained,
@@ -502,7 +577,8 @@ export function extractConsolidatedMetrics(actions: any[] = []): {
 export function computeConsolidatedAccountResults(
   spend: number,
   actions: any[] = [],
-  costPerActionType: any[] = []
+  costPerActionType: any[] = [],
+  conversions: any[] = []
 ): ConsolidatedAccountResults {
   const {
     totalLeads,
@@ -510,25 +586,21 @@ export function computeConsolidatedAccountResults(
     totalVisitas,
     followersGained,
     followerActionType
-  } = extractConsolidatedMetrics(actions);
+  } = extractConsolidatedMetrics(actions, conversions);
 
   let resultsType: 'leads' | 'conversas' | 'visitas' | 'nenhum' = 'nenhum';
   let resultsCount = 0;
   let cpl: number | null = null;
 
-  // Hierarquia da agência: Conversas dominante > Leads > Conversas > Visitas
-  if (totalConversas > 0 && totalConversas >= totalLeads * 3) {
-    resultsType = 'conversas';
-    resultsCount = totalConversas;
-    cpl = spend > 0 ? parseFloat((spend / totalConversas).toFixed(2)) : null;
-  } else if (totalLeads > 0) {
-    resultsType = 'leads';
-    resultsCount = totalLeads;
-    cpl = spend > 0 ? parseFloat((spend / totalLeads).toFixed(2)) : null;
-  } else if (totalConversas > 0) {
-    resultsType = 'conversas';
-    resultsCount = totalConversas;
-    cpl = spend > 0 ? parseFloat((spend / totalConversas).toFixed(2)) : null;
+  // Soma unificada de tudo que engloba Lead (Leads, Leads do site, Contatos no site + Conversas iniciadas)
+  const combinedLeads = totalLeads + totalConversas;
+  if (combinedLeads > 0) {
+    resultsCount = combinedLeads;
+    resultsType =
+      totalConversas > 0 && (totalLeads === 0 || totalConversas > totalLeads * 3)
+        ? 'conversas'
+        : 'leads';
+    cpl = spend > 0 ? parseFloat((spend / combinedLeads).toFixed(2)) : null;
   } else if (totalVisitas > 0) {
     resultsType = 'visitas';
     resultsCount = totalVisitas;
@@ -725,22 +797,22 @@ export function classifyCampaignForCpl(
 
   // 3. Caso especial: OUTCOME_ENGAGEMENT (na Meta ODAX pode ser Mensagens/WhatsApp/Direct OU Engajamento/Vídeo)
   if (objective === 'OUTCOME_ENGAGEMENT' || !objective) {
-    const metrics = extractConsolidatedMetrics(row.actions || []);
+    const metrics = extractConsolidatedMetrics(row.actions || [], row.conversions || []);
     const looksLikeProfileOrAwareness =
       /visita|perfil|seguidor|turbinar|impulsionar|alcance|reconhecimento|video\s*view|\bvv\b/i.test(campName) &&
-      !/lead|mensag|wpp|whats|direct|convers[aã]o|\bconv\b|rmkt|capt|agend/i.test(campName);
+      !/lead|mensag|wpp|whats|direct|convers[aã]o|\bconv\b|rmkt|capt|agend|contato|site/i.test(campName);
 
     if (looksLikeProfileOrAwareness) {
       return { category: 'PROFILE_TRAFFIC' };
     }
 
-    if (metrics.totalConversas > 0) {
-      return { category: 'CONVERSION', subtype: 'MESSAGING' };
-    }
     if (metrics.totalLeads > 0) {
       return { category: 'CONVERSION', subtype: 'LEAD' };
     }
-    if (/lead|mensag|wpp|whats|direct|convers[aã]o|rmkt|capt|agend/i.test(campName)) {
+    if (metrics.totalConversas > 0) {
+      return { category: 'CONVERSION', subtype: 'MESSAGING' };
+    }
+    if (/lead|mensag|wpp|whats|direct|convers[aã]o|rmkt|capt|agend|contato/i.test(campName)) {
       return { category: 'CONVERSION', subtype: 'MESSAGING' };
     }
   }
@@ -793,7 +865,7 @@ function computeCampaignLevelAggregation(
     const rowSpend = row.spend || 0;
     totalSpend += rowSpend;
 
-    const metrics = extractConsolidatedMetrics(row.actions || []);
+    const metrics = extractConsolidatedMetrics(row.actions || [], row.conversions || []);
     const rowVisits =
       row.instagram_profile_visits && row.instagram_profile_visits > 0
         ? row.instagram_profile_visits
@@ -818,18 +890,13 @@ function computeCampaignLevelAggregation(
       conversionSpend += rowSpend;
       conversionCampaignsCount += 1;
 
-      if (classification.subtype === 'MESSAGING') {
-        if (metrics.totalConversas > 0) {
-          conversionConversas += metrics.totalConversas;
-        } else if (metrics.totalLeads > 0) {
-          conversionLeads += metrics.totalLeads;
-        }
-      } else {
-        if (metrics.totalLeads > 0) {
-          conversionLeads += metrics.totalLeads;
-        } else if (metrics.totalConversas > 0) {
-          conversionConversas += metrics.totalConversas;
-        }
+      // Soma TUDO que engloba lead nas campanhas de conversão:
+      // Leads + Leads do site + Contatos no site (`conversions.contact_total`) + Conversas iniciadas
+      if (metrics.totalLeads > 0) {
+        conversionLeads += metrics.totalLeads;
+      }
+      if (metrics.totalConversas > 0) {
+        conversionConversas += metrics.totalConversas;
       }
     } else if (classification.category === 'PROFILE_TRAFFIC') {
       profileTrafficSpend += rowSpend;
@@ -843,12 +910,11 @@ function computeCampaignLevelAggregation(
 
   const totalConversionResults = conversionLeads + conversionConversas;
   let resultsType: 'leads' | 'conversas' | 'visitas' | 'nenhum' = 'nenhum';
-  if (conversionConversas > 0 && conversionConversas >= conversionLeads) {
-    resultsType = 'conversas';
-  } else if (conversionLeads > 0) {
-    resultsType = 'leads';
-  } else if (conversionConversas > 0) {
-    resultsType = 'conversas';
+  if (totalConversionResults > 0) {
+    resultsType =
+      conversionConversas > 0 && (conversionLeads === 0 || conversionConversas > conversionLeads * 3)
+        ? 'conversas'
+        : 'leads';
   }
 
   const cpl =
@@ -1207,14 +1273,14 @@ export async function fetchCarteiraAccounts(
 
           const promises: Array<Promise<any>> = [];
 
-          // (A) Insights em NÍVEL DE CAMPANHA no período selecionado (inclui instagram_profile_follow e instagram_profile_visits!)
+          // (A) Insights em NÍVEL DE CAMPANHA no período selecionado (inclui `conversions` para Contatos no site e `instagram_profile_follow`!)
           const periodPromiseIdx = !periodCached
             ? promises.push(
                 metaGetWithRetry(`${GRAPH_API_BASE}/${actId}/insights`, {
                   access_token: token,
                   level: 'campaign',
                   fields:
-                    'campaign_id,campaign_name,objective,spend,impressions,clicks,inline_link_clicks,instagram_profile_follow,instagram_profile_visits,actions,cost_per_action_type',
+                    'campaign_id,campaign_name,objective,spend,impressions,clicks,inline_link_clicks,instagram_profile_follow,instagram_profile_visits,actions,conversions,cost_per_action_type',
                   limit: 200,
                   ...dateParams
                 }).catch(() =>
@@ -1222,10 +1288,19 @@ export async function fetchCarteiraAccounts(
                     access_token: token,
                     level: 'campaign',
                     fields:
-                      'campaign_id,campaign_name,objective,spend,impressions,clicks,inline_link_clicks,actions,cost_per_action_type',
+                      'campaign_id,campaign_name,objective,spend,impressions,clicks,inline_link_clicks,actions,conversions,cost_per_action_type',
                     limit: 200,
                     ...dateParams
-                  })
+                  }).catch(() =>
+                    metaGetWithRetry(`${GRAPH_API_BASE}/${actId}/insights`, {
+                      access_token: token,
+                      level: 'campaign',
+                      fields:
+                        'campaign_id,campaign_name,objective,spend,impressions,clicks,inline_link_clicks,actions,cost_per_action_type',
+                      limit: 200,
+                      ...dateParams
+                    })
+                  )
                 )
               ) - 1
             : -1;
@@ -1310,6 +1385,7 @@ export async function fetchCarteiraAccounts(
                 instagram_profile_follow: parseInt(r.instagram_profile_follow || '0', 10) || 0,
                 instagram_profile_visits: parseInt(r.instagram_profile_visits || '0', 10) || 0,
                 actions: Array.isArray(r.actions) ? r.actions : [],
+                conversions: Array.isArray(r.conversions) ? r.conversions : [],
                 cost_per_action_type: Array.isArray(r.cost_per_action_type)
                   ? r.cost_per_action_type
                   : []
