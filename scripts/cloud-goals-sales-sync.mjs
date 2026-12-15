@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 /**
- * Vistoria Diária em Nuvem — Goals -> DashTF (Sem Venda / Consultas)
- * Roda no GitHub Actions todos os dias às 00:01 e 12:59 (America/Sao_Paulo).
+ * Vistoria Diária em Nuvem — Goals (EXCLUSIVAMENTE aba Vendas do Dia) -> DashTF
+ * Roda no GitHub Actions todos os dias às 00:01 e 12:59 (America/Sao_Paulo) + 1-clique no painel.
  *
  * O que faz:
  * 1. Faz login no Goals (https://goals.dottech.ai) usando GOALS_EMAIL / GOALS_PASSWORD.
- * 2. Abre /vendas-do-dia (abas Consultas -> Por projeto e Consultas -> Sem venda) e /dashboard
- *    (Este mês + Mês anterior) capturando passivamente `projects` e `daily_metrics` (consultation_sales)
- *    + a tabela oficial "Sem venda" do Goals.
- * 3. Calcula `last_sale_date`, `days_without_sale` e `monthly_consultas` para cada projeto comercial.
- * 4. Atualiza `account_settings` no Supabase do DashTF (preservando contas só tráfego com null).
+ * 2. Acessa SOMENTE `Dashboard > Vendas do Dia` (`/vendas-do-dia`).
+ * 3. Na sub-aba `Consultas → Por projeto`, percorre DIA A DIA do dia 1 do mês atual até hoje
+ *    (ex.: 01/12 até 15/12), lendo exatamente as tabelas visíveis (respeitando "Quem aparece em consultas").
+ * 4. Na sub-aba `Consultas → Sem venda`, complementa a última data de venda de projetos que ainda
+ *    estão com 0 vendas no mês atual (ex.: última venda em mês anterior ou "mais de 12 meses").
+ * 5. Registra cada dia (`sale_date`, `consultas`, `revenue`) em `public.goals_daily_sales`
+ *    e atualiza `last_sale_date`, `days_without_sale`, `monthly_consultas` e `sales_synced_at`
+ *    em `public.account_settings` (limpando projetos que não fazem parte da aba Vendas do Dia).
  */
 
 import { chromium } from 'playwright';
@@ -23,6 +26,21 @@ const SUPABASE_URL =
 const SUPABASE_ANON_KEY =
   process.env.VITE_SUPABASE_ANON_KEY ||
   'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImFjenNvdXlwcWdqbHJxZG1ydHdxIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODcxMDQ0MzUsImV4cCI6MjEwMjY4MDQzNX0.3SCk-WeS9T5sTPP8R9McTXq5WY43cigcUC9H5kEAf7c';
+
+const PT_MONTHS = [
+  'janeiro',
+  'fevereiro',
+  'março',
+  'abril',
+  'maio',
+  'junho',
+  'julho',
+  'agosto',
+  'setembro',
+  'outubro',
+  'novembro',
+  'dezembro'
+];
 
 function getTodayBrtStr() {
   return new Intl.DateTimeFormat('en-CA', {
@@ -42,10 +60,19 @@ function normalizeKey(str) {
     .trim();
 }
 
+/**
+ * Remove parênteses finais inclusive aninhados (ex.: "Blesk Clinic Center (CA - Blesk (cartão))" -> "Blesk Clinic Center").
+ */
 function stripParenthetical(str) {
-  return String(str || '')
-    .replace(/\s*\([^)]*\)\s*$/g, '')
-    .trim();
+  let s = String(str || '').trim();
+  const firstParen = s.indexOf('(');
+  if (firstParen > 0) {
+    return s.slice(0, firstParen).trim();
+  }
+  while (/\([^()]*\)/.test(s)) {
+    s = s.replace(/\([^()]*\)/g, '').trim();
+  }
+  return s;
 }
 
 function diffCalendarDays(fromIso, toIso) {
@@ -57,7 +84,7 @@ function diffCalendarDays(fromIso, toIso) {
 }
 
 /**
- * Fórmula oficial do Goals ("Sem vender"):
+ * Regra oficial do Goals ("Sem vender"):
  * Dias completos sem venda excluindo o dia de hoje (ex.: última venda 01/12 em 15/12 = 13 dias;
  * venda hoje ou ontem = 0 dias).
  */
@@ -98,6 +125,25 @@ function parseSemVenderDays(raw) {
   const numOnly = cleaned.match(/^(\d+)$/);
   if (numOnly) return parseInt(numOnly[1], 10);
   return null;
+}
+
+function parseBrlCurrency(raw) {
+  const text = String(raw || '').replace(/\u00A0/g, ' ').trim();
+  const m = text.match(/([\d.,]+)/);
+  if (!m) return 0;
+  const s = m[1];
+  let norm = s;
+  const lc = s.lastIndexOf(',');
+  const ld = s.lastIndexOf('.');
+  if (lc > -1 && ld > -1) {
+    norm = lc > ld ? s.replace(/\./g, '').replace(',', '.') : s.replace(/,/g, '');
+  } else if (lc > -1) {
+    norm = s.length - lc - 1 <= 2 ? s.replace(',', '.') : s.replace(/,/g, '');
+  } else if (ld > -1) {
+    norm = s.length - ld - 1 <= 2 ? s : s.replace(/\./g, '');
+  }
+  const val = parseFloat(norm);
+  return !isNaN(val) && val >= 0 ? parseFloat(val.toFixed(2)) : 0;
 }
 
 async function sbFetch(endpoint, options = {}) {
@@ -150,6 +196,117 @@ async function loginToGoals(page) {
   console.log(`✅ Login concluído no Goals (${page.url()})`);
 }
 
+/**
+ * Seleciona um único dia D (1..31) do mês atual no react-day-picker de /vendas-do-dia.
+ */
+async function selectSingleDayInVendasDoDia(page, dayNum, monthNum, yearNum) {
+  const dd = String(dayNum).padStart(2, '0');
+  const mm = String(monthNum).padStart(2, '0');
+  const yy = String(yearNum).slice(2);
+  const targetRange = `${dd}/${mm}/${yy} - ${dd}/${mm}/${yy}`;
+  const targetSingle = `${dd}/${mm}/${yy}`;
+  const monthLabelRegex = new RegExp(`${PT_MONTHS[monthNum - 1]}.*${yearNum}`, 'i');
+
+  const periodBtn = page
+    .locator('main button')
+    .filter({ hasText: /\d{2}\/\d{2}\/\d{2}|Selecione o período/i })
+    .first();
+
+  const alreadyLabel = (await periodBtn.innerText()).trim();
+  if (alreadyLabel === targetRange || alreadyLabel === targetSingle) {
+    return true;
+  }
+
+  await periodBtn.click();
+  const dialog = page.getByRole('dialog').last();
+  await dialog.waitFor({ state: 'visible', timeout: 10000 });
+
+  let monthGrid = dialog.getByRole('grid', { name: monthLabelRegex }).first();
+  if ((await monthGrid.count()) === 0) {
+    monthGrid = dialog.locator('[role="grid"]').first();
+  }
+
+  const dayBtn = monthGrid
+    .locator('button[name="day"]:not(.day-outside)')
+    .filter({ hasText: new RegExp(`^${dayNum}$`) })
+    .first();
+
+  if ((await dayBtn.count()) === 0) {
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
+    return false;
+  }
+
+  for (let clickAttempt = 0; clickAttempt < 4; clickAttempt++) {
+    const curLabel = (await periodBtn.innerText()).trim();
+    if (curLabel === targetRange) break;
+    await dayBtn.click();
+    await page.waitForTimeout(160);
+    const afterLabel = (await periodBtn.innerText()).trim();
+    if (afterLabel === targetRange) break;
+    // No react-day-picker, após limpar e clicar 1 vez fica "DD/MM/YY" (já aplica o dia único)
+    if (afterLabel === targetSingle && clickAttempt >= 2) break;
+  }
+
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
+  // Aguarda a re-renderização das tabelas em main
+  await page.waitForTimeout(450);
+
+  const finalLabel = (await periodBtn.innerText()).trim();
+  return finalLabel === targetRange || finalLabel === targetSingle;
+}
+
+/**
+ * Lê as tabelas visíveis de `Consultas → Por projeto` para o dia atualmente selecionado em /vendas-do-dia.
+ */
+async function readPorProjetoDaySnapshot(page) {
+  const soldProjects = new Map(); // pKey -> { project_name, consultas, revenue }
+  const zeroProjects = new Map(); // pKey -> { project_name, situacao }
+
+  const tables = page.locator('main table');
+  const tCount = await tables.count();
+
+  for (let t = 0; t < tCount; t++) {
+    const tbl = tables.nth(t);
+    const headers = (await tbl.locator('thead th').allInnerTexts()).map(h => normalizeKey(h));
+    const hasConsultasCol = headers.some(h => h.includes('consultas'));
+    const hasSituacaoCol = headers.some(h => h.includes('situacao'));
+
+    const rows = tbl.locator('tbody tr');
+    const rCount = await rows.count();
+
+    for (let r = 0; r < rCount; r++) {
+      const cells = (await rows.nth(r).locator('td').allInnerTexts()).map(c => c.trim());
+      if (cells.length === 0) continue;
+      const projName = cells[0];
+      if (!projName || /^total$/i.test(projName)) continue;
+      const pKey = normalizeKey(projName);
+
+      if (hasConsultasCol && cells.length >= 4) {
+        const consMatch = (cells[3] || '').match(/(\d+)/);
+        const consultas = consMatch ? parseInt(consMatch[1], 10) : 0;
+        const revenue = cells.length >= 5 ? parseBrlCurrency(cells[4]) : 0;
+        if (consultas > 0) {
+          const prev = soldProjects.get(pKey);
+          soldProjects.set(pKey, {
+            project_name: projName,
+            consultas: (prev?.consultas || 0) + consultas,
+            revenue: parseFloat(((prev?.revenue || 0) + revenue).toFixed(2))
+          });
+        }
+      } else if (hasSituacaoCol) {
+        zeroProjects.set(pKey, {
+          project_name: projName,
+          situacao: cells[1] || ''
+        });
+      }
+    }
+  }
+
+  return { soldProjects, zeroProjects };
+}
+
 async function main() {
   if (!GOALS_EMAIL || !GOALS_PASSWORD) {
     console.error('❌ Defina os secrets GOALS_EMAIL e GOALS_PASSWORD antes de executar.');
@@ -157,14 +314,15 @@ async function main() {
   }
 
   const todayIso = getTodayBrtStr();
-  const currentMonthPrefix = todayIso.slice(0, 7); // YYYY-MM
-  console.log(`📅 Iniciando vistoria diária de vendas/consultas (hoje BRT: ${todayIso})...`);
+  const [curYear, curMonth, curDay] = todayIso.split('-').map(Number);
+  console.log(
+    `📅 Vistoria exclusiva em Vendas do Dia — registrando dia a dia de 01/${String(curMonth).padStart(2, '0')} até ${String(curDay).padStart(2, '0')}/${String(curMonth).padStart(2, '0')}/${curYear}...`
+  );
 
-  // Estruturas capturadas passivamente das respostas da própria sessão autenticada do Goals
-  const projectIdToName = new Map();
-  // Map<projectId, Map<metricDate, { consultation_sales: number }>>
-  const dailyByProject = new Map();
-  const seenResponseUrls = new Set();
+  // Map<pKey, { project_name: string, daily: Map<YYYY-MM-DD, { consultas: number, revenue: number }> }>
+  const projectHistory = new Map();
+  // Map<pKey, { project_name, last_sale_date, days_without_sale, monthly_consultas }>
+  const semVendaFallback = new Map();
 
   const browser = await chromium.launch({ headless: true });
   const context = await browser.newContext({
@@ -174,114 +332,78 @@ async function main() {
   });
   const page = await context.newPage();
 
-  page.on('response', async res => {
-    try {
-      const url = res.url();
-      if (!url.includes('/rest/v1/')) return;
-      if (res.status() < 200 || res.status() >= 300) return;
-
-      if (url.includes('/rest/v1/projects')) {
-        const json = await res.json().catch(() => null);
-        if (Array.isArray(json)) {
-          for (const p of json) {
-            if (p?.id && p?.name) {
-              projectIdToName.set(String(p.id), String(p.name).trim());
-            }
-          }
-        }
-      } else if (url.includes('/rest/v1/daily_metrics')) {
-        // Evita re-somar o mesmo endpoint paginado caso dispare duas vezes
-        const isFirstSeenUrl = !seenResponseUrls.has(url);
-        seenResponseUrls.add(url);
-        const json = await res.json().catch(() => null);
-        if (Array.isArray(json)) {
-          // Agrupa por (project_id, metric_date) dentro desta resposta específica
-          const batchSum = new Map();
-          for (const row of json) {
-            const pid = row?.project_id ? String(row.project_id) : '';
-            const mDate = row?.metric_date ? String(row.metric_date).slice(0, 10) : '';
-            if (!pid || !/^\d{4}-\d{2}-\d{2}$/.test(mDate)) continue;
-            const consultas = Number(row?.consultation_sales) || 0;
-            const key = `${pid}::${mDate}`;
-            batchSum.set(key, (batchSum.get(key) || 0) + consultas);
-          }
-
-          for (const [key, consultas] of batchSum.entries()) {
-            const [pid, mDate] = key.split('::');
-            if (!dailyByProject.has(pid)) dailyByProject.set(pid, new Map());
-            const dateMap = dailyByProject.get(pid);
-            const prev = dateMap.get(mDate) || 0;
-            // Se a mesma data vier em outra página/tela, usa o maior valor consolidado sem duplicar
-            dateMap.set(mDate, isFirstSeenUrl ? Math.max(prev, consultas) : Math.max(prev, consultas));
-          }
-        }
-      }
-    } catch {
-      // ignora respostas não-JSON
-    }
-  });
-
-  // Dados lidos direto das tabelas DOM de /vendas-do-dia
-  const semVendaByProjectKey = new Map();
-  const soldTodayProjectKeys = new Set();
-  const commercialKnownKeys = new Set();
-
   try {
     await loginToGoals(page);
 
-    // 1. Acessa /vendas-do-dia (carrega daily_metrics 30-60d + Por projeto + Sem venda)
-    console.log('📊 [1/2] Inspecionando Dashboard > Vendas do Dia (/vendas-do-dia)...');
+    console.log('📊 Acessando Dashboard > Vendas do Dia (/vendas-do-dia)...');
     await page.goto(`${GOALS_BASE}/vendas-do-dia`, {
       waitUntil: 'domcontentloaded',
       timeout: 45000
     });
-    await page.waitForTimeout(3500);
+    await page.locator('main table').first().waitFor({ state: 'visible', timeout: 30000 });
+    await page.waitForTimeout(1800);
 
-    // Lê tabelas da sub-aba padrão "Por projeto" (quem vendeu hoje + quem não vendeu hoje)
-    const porProjetoTables = page.locator('table');
-    const tablesCount = await porProjetoTables.count();
-    for (let t = 0; t < tablesCount; t++) {
-      const tbl = porProjetoTables.nth(t);
-      const headers = (await tbl.locator('thead th').allInnerTexts()).map(h =>
-        normalizeKey(h)
-      );
-      const rows = tbl.locator('tbody tr');
-      const rCount = await rows.count();
-      const hasConsultasCol = headers.some(h => h.includes('consultas'));
-      const hasSituacaoCol = headers.some(h => h.includes('situacao'));
-
-      for (let r = 0; r < rCount; r++) {
-        const cells = (await rows.nth(r).locator('td').allInnerTexts()).map(c => c.trim());
-        if (cells.length === 0) continue;
-        const projName = cells[0];
-        if (!projName || /^total$/i.test(projName)) continue;
-        const pKey = normalizeKey(projName);
-        commercialKnownKeys.add(pKey);
-
-        if (hasConsultasCol && cells.length >= 4) {
-          const consMatch = (cells[3] || '').match(/(\d+)/);
-          const consNum = consMatch ? parseInt(consMatch[1], 10) : 0;
-          if (consNum > 0) {
-            soldTodayProjectKeys.add(pKey);
-          }
-        } else if (hasSituacaoCol) {
-          // Já adicionado a commercialKnownKeys
-        }
-      }
+    // Garante que estamos na aba "Consultas" -> "Por projeto"
+    const porProjetoTab = page
+      .getByRole('tab', { name: /^Por projeto$/i })
+      .or(page.getByRole('button', { name: /^Por projeto$/i }))
+      .first();
+    if ((await porProjetoTab.count()) > 0) {
+      await porProjetoTab.click().catch(() => {});
+      await page.waitForTimeout(500);
     }
 
-    // Clica na sub-aba "Sem venda" sob Consultas
+    // 1. Percorre DIA A DIA do dia 1 até hoje (ex.: 01/12 até 15/12) na aba Vendas do Dia
+    for (let day = 1; day <= curDay; day++) {
+      const dateIso = `${curYear}-${String(curMonth).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      const ok = await selectSingleDayInVendasDoDia(page, day, curMonth, curYear);
+      if (!ok) {
+        console.warn(`⚠️ Não foi possível selecionar o dia ${dateIso} no calendário.`);
+        continue;
+      }
+
+      const { soldProjects, zeroProjects } = await readPorProjetoDaySnapshot(page);
+
+      let dayTotalConsultas = 0;
+      for (const [pKey, info] of soldProjects.entries()) {
+        dayTotalConsultas += info.consultas;
+        if (!projectHistory.has(pKey)) {
+          projectHistory.set(pKey, { project_name: info.project_name, daily: new Map() });
+        }
+        projectHistory.get(pKey).daily.set(dateIso, {
+          consultas: info.consultas,
+          revenue: info.revenue
+        });
+      }
+
+      for (const [pKey, info] of zeroProjects.entries()) {
+        if (!projectHistory.has(pKey)) {
+          projectHistory.set(pKey, { project_name: info.project_name, daily: new Map() });
+        }
+        if (!projectHistory.get(pKey).daily.has(dateIso)) {
+          projectHistory.get(pKey).daily.set(dateIso, { consultas: 0, revenue: 0 });
+        }
+      }
+
+      console.log(
+        `   📆 ${dateIso}: ${soldProjects.size} projeto(s) venderam (${dayTotalConsultas} consultas) | ${zeroProjects.size} sem venda no dia`
+      );
+    }
+
+    // 2. Abre a sub-aba "Sem venda" dentro da própria página /vendas-do-dia
+    //    Usada exclusivamente para saber a última venda de projetos que tiveram 0 vendas no mês atual (ex.: > 12 meses ou mês anterior)
     const semVendaTab = page
       .getByRole('tab', { name: /^Sem venda$/i })
       .or(page.getByRole('button', { name: /^Sem venda$/i }))
       .first();
+
     if ((await semVendaTab.count()) > 0) {
       await semVendaTab.click();
-      await page.waitForTimeout(2200);
+      await page.waitForTimeout(2000);
 
-      const svRows = page.locator('table tbody tr');
+      const svRows = page.locator('main table tbody tr');
       const svCount = await svRows.count();
-      console.log(`🔎 Encontradas ${svCount} linhas na aba "Consultas > Sem venda".`);
+      console.log(`🔎 Lendo sub-aba "Consultas → Sem venda" (${svCount} linhas)...`);
 
       for (let i = 0; i < svCount; i++) {
         const cells = (await svRows.nth(i).locator('td').allInnerTexts()).map(c => c.trim());
@@ -290,27 +412,24 @@ async function main() {
         if (!projectName) continue;
 
         const monthlyConsultas = parseInt(cells[6].replace(/\D/g, ''), 10) || 0;
-        const lastSaleRaw = cells[11];
-        const semVenderRaw = cells[12];
-
-        const lastSaleDate = parseDdMmToIso(lastSaleRaw, todayIso);
+        const lastSaleDate = parseDdMmToIso(cells[11], todayIso);
         const daysWithout =
-          parseSemVenderDays(semVenderRaw) ?? calcGoalsDaysWithoutSale(lastSaleDate, todayIso);
-
+          parseSemVenderDays(cells[12]) ?? calcGoalsDaysWithoutSale(lastSaleDate, todayIso);
         const pKey = normalizeKey(projectName);
-        commercialKnownKeys.add(pKey);
 
-        const prev = semVendaByProjectKey.get(pKey);
+        if (!projectHistory.has(pKey)) {
+          projectHistory.set(pKey, { project_name: projectName, daily: new Map() });
+        }
+
+        const prev = semVendaFallback.get(pKey);
         if (!prev) {
-          semVendaByProjectKey.set(pKey, {
+          semVendaFallback.set(pKey, {
             project_name: projectName,
             last_sale_date: lastSaleDate,
             days_without_sale: daysWithout,
-            monthly_consultas: monthlyConsultas,
-            sem_vender_raw: semVenderRaw
+            monthly_consultas: monthlyConsultas
           });
         } else {
-          // Se o projeto aparece em mais de 1 SDR, mantém a venda mais recente (menor dias sem venda) e soma consultas do mês
           const bestLastSale =
             prev.last_sale_date && lastSaleDate
               ? prev.last_sale_date >= lastSaleDate
@@ -322,147 +441,79 @@ async function main() {
               ? Math.min(prev.days_without_sale, daysWithout)
               : prev.days_without_sale ?? daysWithout;
 
-          semVendaByProjectKey.set(pKey, {
+          semVendaFallback.set(pKey, {
             project_name: prev.project_name,
             last_sale_date: bestLastSale,
             days_without_sale: bestDays,
-            monthly_consultas: prev.monthly_consultas + monthlyConsultas,
-            sem_vender_raw: prev.sem_vender_raw
+            monthly_consultas: prev.monthly_consultas + monthlyConsultas
           });
         }
-      }
-    } else {
-      console.warn('⚠️ Sub-aba "Sem venda" não encontrada; seguindo com daily_metrics do /dashboard.');
-    }
-
-    // 2. Acessa /dashboard (Este mês + Mês anterior) para capturar daily_metrics de TODOS os projetos comerciais (inclusive ocultos em /vendas-do-dia)
-    console.log('📈 [2/2] Capturando histórico diário de consultas em /dashboard (Este mês + Mês anterior)...');
-    await page.goto(`${GOALS_BASE}/dashboard`, {
-      waitUntil: 'domcontentloaded',
-      timeout: 45000
-    });
-    await page.waitForTimeout(3000);
-
-    // Seleciona "Mês anterior" para cobrir até 60 dias de histórico diário de consultas
-    const periodBtn = page
-      .locator('main button')
-      .filter({ hasText: /\d{2}\/\d{2}\/\d{2}\s*-\s*\d{2}\/\d{2}\/\d{2}/ })
-      .first();
-    if ((await periodBtn.count()) > 0) {
-      await periodBtn.click();
-      await page.waitForTimeout(400);
-      const prevMonthOpt = page.getByText('Mês anterior', { exact: true }).first();
-      if ((await prevMonthOpt.count()) > 0) {
-        await prevMonthOpt.click();
-        await page.waitForTimeout(400);
-        const filtrarBtn = page.getByRole('button', { name: 'Filtrar', exact: true }).first();
-        if ((await filtrarBtn.count()) > 0) {
-          await filtrarBtn.click();
-        }
-        await page.waitForTimeout(3000);
-      } else {
-        await page.keyboard.press('Escape').catch(() => {});
       }
     }
   } finally {
     await browser.close();
   }
 
-  console.log(
-    `📦 Capturados ${projectIdToName.size} projetos e histórico diário de ${dailyByProject.size} projetos via daily_metrics + ${semVendaByProjectKey.size} projetos na aba Sem venda.`
-  );
+  // 3. Consolida resumo mensal + último dia de venda EXCLUSIVAMENTE a partir dos registros dia a dia de Vendas do Dia
+  const allDatesInMonth = [];
+  for (let d = 1; d <= curDay; d++) {
+    allDatesInMonth.push(
+      `${curYear}-${String(curMonth).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+    );
+  }
 
-  // 3. Consolida mapa final por projeto comercial (combina daily_metrics + tabela Sem venda + vendas de hoje)
   const consolidatedByKey = new Map();
-
-  for (const [pid, dateMap] of dailyByProject.entries()) {
-    const pName = projectIdToName.get(pid);
-    if (!pName) continue;
-    const pKey = normalizeKey(pName);
-    commercialKnownKeys.add(pKey);
-
-    let lastSaleDate = null;
+  for (const [pKey, entry] of projectHistory.entries()) {
     let monthlyConsultas = 0;
+    let lastSaleInMonth = null;
+    const dailySeries = [];
 
-    for (const [mDate, consultas] of dateMap.entries()) {
-      if (mDate.startsWith(currentMonthPrefix)) {
-        monthlyConsultas += consultas;
+    for (const dateIso of allDatesInMonth) {
+      const rec = entry.daily.get(dateIso) || { consultas: 0, revenue: 0 };
+      monthlyConsultas += rec.consultas;
+      if (rec.consultas > 0) {
+        lastSaleInMonth = dateIso;
       }
-      if (consultas > 0 && (!lastSaleDate || mDate > lastSaleDate)) {
-        lastSaleDate = mDate;
-      }
+      dailySeries.push({
+        sale_date: dateIso,
+        consultas: rec.consultas,
+        revenue: rec.revenue
+      });
     }
 
-    const daysWithout = lastSaleDate ? calcGoalsDaysWithoutSale(lastSaleDate, todayIso) : null;
+    const sv = semVendaFallback.get(pKey);
+    let finalLastSale = lastSaleInMonth;
+    let finalDays = lastSaleInMonth ? calcGoalsDaysWithoutSale(lastSaleInMonth, todayIso) : null;
+
+    if (!finalLastSale && sv) {
+      finalLastSale = sv.last_sale_date;
+      finalDays = sv.days_without_sale;
+    }
+
+    // Projeto visível em Vendas do Dia com 0 vendas no mês atual e fora da tabela Sem venda (ex.: sem leads)
+    if (finalDays === null && monthlyConsultas === 0) {
+      finalDays = curDay;
+    }
 
     consolidatedByKey.set(pKey, {
-      project_name: pName,
-      last_sale_date: lastSaleDate,
-      days_without_sale: daysWithout,
+      project_name: entry.project_name,
+      last_sale_date: finalLastSale,
+      days_without_sale: finalDays,
       monthly_consultas: monthlyConsultas,
-      source: 'daily_metrics'
+      daily_series: dailySeries
     });
   }
 
-  // Mescla com a tabela oficial "Sem venda" do Goals (cobre inclusive projetos > 60 dias sem venda!)
-  for (const [pKey, sv] of semVendaByProjectKey.entries()) {
-    const existing = consolidatedByKey.get(pKey);
-    if (!existing) {
-      consolidatedByKey.set(pKey, {
-        project_name: sv.project_name,
-        last_sale_date: sv.last_sale_date,
-        days_without_sale: sv.days_without_sale,
-        monthly_consultas: sv.monthly_consultas,
-        source: 'sem_venda_table'
-      });
-    } else {
-      // Se daily_metrics encontrou venda mais recente, prevalece daily_metrics; se daily_metrics não achou nos últimos 60d, usa a tabela Sem venda
-      let bestLastSale = existing.last_sale_date;
-      let bestDays = existing.days_without_sale;
-
-      if (sv.last_sale_date && (!bestLastSale || sv.last_sale_date > bestLastSale)) {
-        bestLastSale = sv.last_sale_date;
-        bestDays = sv.days_without_sale ?? calcGoalsDaysWithoutSale(sv.last_sale_date, todayIso);
-      } else if (bestDays === null && sv.days_without_sale !== null) {
-        bestDays = sv.days_without_sale;
-      }
-
-      consolidatedByKey.set(pKey, {
-        project_name: existing.project_name,
-        last_sale_date: bestLastSale,
-        days_without_sale: bestDays,
-        monthly_consultas: Math.max(existing.monthly_consultas || 0, sv.monthly_consultas || 0),
-        source: 'merged'
-      });
-    }
-  }
-
-  // Projetos que venderam consulta hoje na aba "Por projeto" ficam explicitamente com 0 dias sem venda
-  for (const pKey of soldTodayProjectKeys) {
-    const existing = consolidatedByKey.get(pKey);
-    consolidatedByKey.set(pKey, {
-      project_name: existing?.project_name || pKey,
-      last_sale_date: todayIso,
-      days_without_sale: 0,
-      monthly_consultas: Math.max(1, existing?.monthly_consultas || 1),
-      source: 'sold_today'
-    });
-  }
-
-  // 4. Carrega contas ativas do DashTF no Supabase e faz o match por nome do projeto no Goals
-  const settingsRes = await sbFetch(
-    '/rest/v1/account_settings?select=account_id,display_name,goals_project_name,meta_cpl,last_sale_date,days_without_sale,monthly_consultas'
+  console.log(
+    `📦 Consolidados ${consolidatedByKey.size} projetos visíveis em Vendas do Dia (${allDatesInMonth.length} dias registrados por projeto).`
   );
 
+  // 4. Carrega contas do DashTF no Supabase e faz o match + limpeza de contas fora de Vendas do Dia
+  const settingsRes = await sbFetch(
+    '/rest/v1/account_settings?select=account_id,display_name,goals_project_name,last_sale_date,days_without_sale,monthly_consultas'
+  );
   if (!settingsRes.ok) {
-    const msg = JSON.stringify(settingsRes.data);
-    if (msg.includes('42703') || msg.includes('last_sale_date') || msg.includes('days_without_sale')) {
-      console.error(
-        '❌ As colunas de vendas ainda não existem em public.account_settings no Supabase. Execute o SQL de migração (last_sale_date, days_without_sale, monthly_consultas, sales_synced_at) primeiro.'
-      );
-      process.exit(1);
-    }
-    throw new Error(`Erro ao ler account_settings: ${msg}`);
+    throw new Error(`Erro ao ler account_settings: ${JSON.stringify(settingsRes.data)}`);
   }
 
   const settingsRows = Array.isArray(settingsRes.data) ? settingsRes.data : [];
@@ -483,7 +534,7 @@ async function main() {
       }
     }
 
-    // Fallback leve por prefixo antes de " - " (ex.: "Dr. Molino - Blefaro")
+    // Fallback por prefixo antes de " - " (ex.: "Dr. Molino - Blefaro")
     for (const key of candidates) {
       const prefix = key.split(' - ')[0].trim();
       if (prefix.length >= 6 && consolidatedByKey.has(prefix)) {
@@ -500,38 +551,37 @@ async function main() {
 
   const nowIso = new Date().toISOString();
   let updatedCount = 0;
+  let clearedCount = 0;
   let noSale3Plus = 0;
   let noSale7Plus = 0;
   let noSale14Plus = 0;
-  let trafficOnlySkipped = 0;
+  const dailyRowsToUpsert = [];
 
   for (const row of settingsRows) {
     const match = findSalesMatch(row);
+
     if (!match) {
-      trafficOnlySkipped++;
+      // Conta não aparece na aba Vendas do Dia -> garante que não fique com resquício de /dashboard
+      if (
+        row.days_without_sale !== null ||
+        row.last_sale_date !== null ||
+        row.monthly_consultas !== null
+      ) {
+        const clearRes = await sbFetch(
+          `/rest/v1/account_settings?account_id=eq.${encodeURIComponent(row.account_id)}`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({
+              last_sale_date: null,
+              days_without_sale: null,
+              monthly_consultas: null,
+              sales_synced_at: nowIso
+            })
+          }
+        );
+        if (clearRes.ok) clearedCount++;
+      }
       continue;
-    }
-
-    let finalLastSale = match.last_sale_date;
-    let finalDays = match.days_without_sale;
-    const finalMonthly = match.monthly_consultas ?? null;
-
-    // Rede de segurança por delta: se não temos data mas monthly_consultas aumentou desde o último snapshot, houve venda hoje!
-    if (
-      !finalLastSale &&
-      finalMonthly !== null &&
-      typeof row.monthly_consultas === 'number' &&
-      finalMonthly > row.monthly_consultas
-    ) {
-      finalLastSale = todayIso;
-      finalDays = 0;
-    } else if (finalDays === null && row.last_sale_date) {
-      // Preserva a última data de venda conhecida se os últimos 60 dias estão zerados
-      finalLastSale = String(row.last_sale_date).slice(0, 10);
-      finalDays = calcGoalsDaysWithoutSale(finalLastSale, todayIso);
-    } else if (finalDays === null && finalMonthly === 0) {
-      // Projeto comercial ativo no Goals com 0 consultas em 60 dias
-      finalDays = 60;
     }
 
     const patchRes = await sbFetch(
@@ -539,9 +589,9 @@ async function main() {
       {
         method: 'PATCH',
         body: JSON.stringify({
-          last_sale_date: finalLastSale || null,
-          days_without_sale: finalDays,
-          monthly_consultas: finalMonthly,
+          last_sale_date: match.last_sale_date || null,
+          days_without_sale: match.days_without_sale,
+          monthly_consultas: match.monthly_consultas,
           sales_synced_at: nowIso
         })
       }
@@ -549,11 +599,48 @@ async function main() {
 
     if (patchRes.ok) {
       updatedCount++;
-      if (typeof finalDays === 'number' && finalDays >= 3) noSale3Plus++;
-      if (typeof finalDays === 'number' && finalDays >= 7) noSale7Plus++;
-      if (typeof finalDays === 'number' && finalDays >= 14) noSale14Plus++;
+      if (typeof match.days_without_sale === 'number' && match.days_without_sale >= 3) noSale3Plus++;
+      if (typeof match.days_without_sale === 'number' && match.days_without_sale >= 7) noSale7Plus++;
+      if (typeof match.days_without_sale === 'number' && match.days_without_sale >= 14) noSale14Plus++;
+
+      for (const d of match.daily_series) {
+        dailyRowsToUpsert.push({
+          account_id: row.account_id,
+          goals_project_name: match.project_name,
+          sale_date: d.sale_date,
+          consultas: d.consultas,
+          revenue: d.revenue,
+          synced_at: nowIso
+        });
+      }
     } else {
       console.warn(`⚠️ Falha ao atualizar ${row.account_id} (${row.display_name}):`, patchRes.data);
+    }
+  }
+
+  // 5. Persiste o histórico DIA A DIA (01 até hoje) na tabela public.goals_daily_sales em lotes de 200
+  let dailySavedCount = 0;
+  let dailyTableMissing = false;
+  for (let i = 0; i < dailyRowsToUpsert.length; i += 200) {
+    const chunk = dailyRowsToUpsert.slice(i, i + 200);
+    const upRes = await sbFetch('/rest/v1/goals_daily_sales?on_conflict=account_id,sale_date', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates' },
+      body: JSON.stringify(chunk)
+    });
+    if (upRes.ok) {
+      dailySavedCount += chunk.length;
+    } else {
+      const errText = JSON.stringify(upRes.data);
+      if (errText.includes('PGRST205') || errText.includes('goals_daily_sales')) {
+        dailyTableMissing = true;
+        console.warn(
+          '⚠️ Tabela public.goals_daily_sales ainda não foi criada no Supabase; account_settings atualizado normalmente.'
+        );
+        break;
+      } else {
+        console.warn('⚠️ Aviso ao gravar lote em goals_daily_sales:', errText);
+      }
     }
   }
 
@@ -561,10 +648,14 @@ async function main() {
     JSON.stringify(
       {
         ok: true,
-        today_brt: todayIso,
-        goals_projects_inspected: consolidatedByKey.size,
+        source: 'vendas_do_dia_only',
+        period_recorded: `${allDatesInMonth[0]}..${allDatesInMonth[allDatesInMonth.length - 1]}`,
+        days_inspected: allDatesInMonth.length,
+        vendas_do_dia_projects: consolidatedByKey.size,
         dashtf_accounts_updated: updatedCount,
-        traffic_only_skipped: trafficOnlySkipped,
+        non_vendas_do_dia_cleared: clearedCount,
+        daily_rows_saved: dailySavedCount,
+        daily_table_missing: dailyTableMissing,
         sem_venda_3_plus: noSale3Plus,
         sem_venda_7_plus: noSale7Plus,
         sem_venda_14_plus: noSale14Plus,
@@ -577,6 +668,6 @@ async function main() {
 }
 
 main().catch(err => {
-  console.error('❌ Falha na vistoria diária de vendas do Goals:', err);
+  console.error('❌ Falha na vistoria dia a dia de Vendas do Dia:', err);
   process.exit(1);
 });

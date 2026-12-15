@@ -52,7 +52,9 @@ import { getAccountStatusInfo, getSavedMetaConfig } from '../services/metaDataEn
 import {
   DEFAULT_ALERT_DAYS_THRESHOLD,
   DEFAULT_META_CPS,
+  DailySaleRecord,
   fetchAllClientConfigs,
+  fetchMonthlyDailySalesMap,
   getClientConfigsCacheSync
 } from '../services/clientConfigService';
 import { triggerCloudSalesAudit } from '../services/goalsSyncService';
@@ -175,6 +177,7 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
   const [copiedChargeId, setCopiedChargeId] = useState<string | null>(null);
   const [isAuditingSales, setIsAuditingSales] = useState<boolean>(false);
   const [salesAuditMessage, setSalesAuditMessage] = useState<string | null>(null);
+  const [dailySalesMap, setDailySalesMap] = useState<Record<string, DailySaleRecord[]>>({});
   const salesPollTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -209,6 +212,11 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
       .catch(() => {
         if (active) setIsConfigsReady(true);
       });
+    fetchMonthlyDailySalesMap(isForced)
+      .then(dMap => {
+        if (active) setDailySalesMap(dMap);
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
@@ -752,6 +760,9 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
             salesPollTimerRef.current = null;
           }
           setClientConfigsMap(freshConfigs);
+          fetchMonthlyDailySalesMap(true)
+            .then(dMap => setDailySalesMap(dMap))
+            .catch(() => {});
           setItems(prev => {
             const updated = prev.map(item => {
               const cfg = freshConfigs[item.id];
@@ -1303,6 +1314,11 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
             const zeroToday = isZeroSpendToday(item);
             const daysWithoutSale = getEffectiveDaysWithoutSale(item);
             const showNoSaleBadge = daysWithoutSale !== null && daysWithoutSale >= 3;
+            const dailySalesHistory = dailySalesMap[item.id] || [];
+            const daysWithSalesStr = dailySalesHistory
+              .filter(d => d.consultas > 0)
+              .map(d => `${d.sale_date.slice(8, 10)}/${d.sale_date.slice(5, 7)} (${d.consultas})`)
+              .join(', ');
 
             const topBarColor =
               healthLevel === 'CRITICO'
@@ -1362,8 +1378,9 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
                                   ? `Última consulta no Goals: ${formatIsoDateBr(item.last_sale_date)}`
                                   : 'Sem consulta registrada no período monitorado no Goals') +
                                 (item.monthly_consultas !== null && item.monthly_consultas !== undefined
-                                  ? ` • Consultas no mês: ${item.monthly_consultas}`
+                                  ? ` • Consultas no mês (Vendas do Dia): ${item.monthly_consultas}`
                                   : '') +
+                                (daysWithSalesStr ? ` • Dias c/ venda: ${daysWithSalesStr}` : '') +
                                 (item.sales_synced_at
                                   ? ` • Vistoria: ${new Date(item.sales_synced_at).toLocaleString('pt-BR')}`
                                   : '')

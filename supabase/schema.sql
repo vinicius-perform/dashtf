@@ -295,5 +295,31 @@ DO $$ BEGIN
 END $$;
 
 
+-- ============================================================================
+-- TABELA 10: REGISTRO DIÁRIO DE VENDAS/CONSULTAS DO GOALS (ABA VENDAS DO DIA)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.goals_daily_sales (
+    id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+    account_id VARCHAR(255) NOT NULL,
+    goals_project_name VARCHAR(255) NOT NULL,
+    sale_date DATE NOT NULL,
+    consultas INTEGER NOT NULL DEFAULT 0,
+    revenue NUMERIC(12, 2) DEFAULT 0,
+    synced_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL,
+    UNIQUE(account_id, sale_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_goals_daily_sales_date ON public.goals_daily_sales(sale_date DESC);
+CREATE INDEX IF NOT EXISTS idx_goals_daily_sales_account ON public.goals_daily_sales(account_id, sale_date DESC);
+
+ALTER TABLE public.goals_daily_sales ENABLE ROW LEVEL SECURITY;
+
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'Enable all access for goals_daily_sales' AND tablename = 'goals_daily_sales') THEN
+        CREATE POLICY "Enable all access for goals_daily_sales" ON public.goals_daily_sales FOR ALL USING (true);
+    END IF;
+END $$;
+
+
 
 

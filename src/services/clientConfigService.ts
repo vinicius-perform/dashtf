@@ -556,3 +556,62 @@ export async function bulkUpsertClientConfigs(
     await upsertClientConfig(item.account_id, item);
   }
 }
+
+export interface DailySaleRecord {
+  sale_date: string;
+  consultas: number;
+  revenue: number;
+}
+
+let inMemoryDailySalesMap: Record<string, DailySaleRecord[]> | null = null;
+let lastDailySalesFetchAt = 0;
+
+/**
+ * Busca o histórico dia a dia de vendas/consultas do mês atual (`public.goals_daily_sales`)
+ * extraído exclusivamente da aba Vendas do Dia do Goals (degrada graciosamente se a tabela ainda não existir).
+ */
+export async function fetchMonthlyDailySalesMap(
+  force = false
+): Promise<Record<string, DailySaleRecord[]>> {
+  const now = Date.now();
+  if (!force && inMemoryDailySalesMap && now - lastDailySalesFetchAt < CLIENT_CONFIGS_FRESH_TTL_MS) {
+    return inMemoryDailySalesMap;
+  }
+
+  const todayBr = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(new Date());
+  const monthStart = `${todayBr.slice(0, 7)}-01`;
+
+  try {
+    const { data, error } = await supabase
+      .from('goals_daily_sales')
+      .select('account_id, sale_date, consultas, revenue')
+      .gte('sale_date', monthStart)
+      .order('sale_date', { ascending: true });
+
+    if (!error && Array.isArray(data)) {
+      const grouped: Record<string, DailySaleRecord[]> = {};
+      data.forEach((row: any) => {
+        const normId = normalizeAccountId(row.account_id);
+        if (!normId || !row.sale_date) return;
+        if (!grouped[normId]) grouped[normId] = [];
+        grouped[normId].push({
+          sale_date: String(row.sale_date).slice(0, 10),
+          consultas: Number(row.consultas) || 0,
+          revenue: Number(row.revenue) || 0
+        });
+      });
+      inMemoryDailySalesMap = grouped;
+      lastDailySalesFetchAt = Date.now();
+      return grouped;
+    }
+  } catch {
+    // Tabela ainda não criada no Supabase — degrada silenciosamente
+  }
+
+  return inMemoryDailySalesMap || {};
+}
