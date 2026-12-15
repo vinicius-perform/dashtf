@@ -21,6 +21,7 @@ import {
   Instagram,
   MessageSquare,
   PauseCircle,
+  RefreshCw,
   Search,
   Settings2,
   Target,
@@ -54,6 +55,7 @@ import {
   fetchAllClientConfigs,
   getClientConfigsCacheSync
 } from '../services/clientConfigService';
+import { triggerCloudSalesAudit } from '../services/goalsSyncService';
 import { formatCurrency, formatNumber } from '../utils/formatters';
 import { getDateInAccountTimezone } from '../utils/timezone';
 
@@ -110,6 +112,15 @@ function formatIsoDateBr(iso?: string | null): string {
   return `${d}/${m}/${y}`;
 }
 
+function formatSalesAuditTimestamp(iso?: string | null): string | null {
+  if (!iso) return null;
+  const dt = new Date(iso);
+  if (isNaN(dt.getTime())) return null;
+  const datePart = dt.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
+  const timePart = dt.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  return `${datePart} às ${timePart}`;
+}
+
 export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
   accounts,
   metaConfig,
@@ -160,8 +171,19 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
   const [configModalAccount, setConfigModalAccount] = useState<MetaAccountCarteiraItem | null>(null);
   const [configModalFocus, setConfigModalFocus] = useState<'claude_url' | 'meta_cpl' | 'general'>('general');
 
-  // Feedback de cópia de cobrança pré-paga
+  // Feedback de cópia de cobrança pré-paga e vistoria de vendas em nuvem
   const [copiedChargeId, setCopiedChargeId] = useState<string | null>(null);
+  const [isAuditingSales, setIsAuditingSales] = useState<boolean>(false);
+  const [salesAuditMessage, setSalesAuditMessage] = useState<string | null>(null);
+  const salesPollTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (salesPollTimerRef.current !== null) {
+        window.clearInterval(salesPollTimerRef.current);
+      }
+    };
+  }, []);
 
   const lastRefreshNonceRef = useRef<number>(refreshNonce);
   const loadSeqRef = useRef<number>(0);
@@ -691,6 +713,77 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
     setNoSaleMinDays(days);
   };
 
+  const handleTriggerSalesAudit = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (isAuditingSales) return;
+
+    const previousSyncedAt = stats.latestSalesSyncedAt || '';
+    setIsAuditingSales(true);
+    setSalesAuditMessage('Iniciando vistoria...');
+
+    const res = await triggerCloudSalesAudit();
+    if (!res.ok) {
+      setIsAuditingSales(false);
+      setSalesAuditMessage(res.error || 'Erro ao iniciar vistoria');
+      window.setTimeout(() => setSalesAuditMessage(null), 5000);
+      return;
+    }
+
+    setSalesAuditMessage('Vistoriando Goals...');
+    let attempts = 0;
+    if (salesPollTimerRef.current !== null) {
+      window.clearInterval(salesPollTimerRef.current);
+    }
+
+    salesPollTimerRef.current = window.setInterval(async () => {
+      attempts++;
+      try {
+        const freshConfigs = await fetchAllClientConfigs(true);
+        let newestTs = '';
+        Object.values(freshConfigs).forEach(cfg => {
+          if (cfg.sales_synced_at && cfg.sales_synced_at > newestTs) {
+            newestTs = cfg.sales_synced_at;
+          }
+        });
+
+        if (newestTs && newestTs !== previousSyncedAt) {
+          if (salesPollTimerRef.current !== null) {
+            window.clearInterval(salesPollTimerRef.current);
+            salesPollTimerRef.current = null;
+          }
+          setClientConfigsMap(freshConfigs);
+          setItems(prev => {
+            const updated = prev.map(item => {
+              const cfg = freshConfigs[item.id];
+              if (!cfg) return item;
+              return {
+                ...item,
+                last_sale_date: cfg.last_sale_date ?? null,
+                days_without_sale: cfg.days_without_sale ?? null,
+                monthly_consultas: cfg.monthly_consultas ?? null,
+                sales_synced_at: cfg.sales_synced_at ?? null
+              };
+            });
+            saveControlTowerSnapshot(snapshotKey, updated);
+            return updated;
+          });
+          setIsAuditingSales(false);
+          setSalesAuditMessage(null);
+          return;
+        }
+      } catch {}
+
+      if (attempts >= 22) {
+        if (salesPollTimerRef.current !== null) {
+          window.clearInterval(salesPollTimerRef.current);
+          salesPollTimerRef.current = null;
+        }
+        setIsAuditingSales(false);
+        setSalesAuditMessage(null);
+      }
+    }, 8000);
+  };
+
   return (
     <div className="p-5 sm:p-6 space-y-5 max-w-[1640px] mx-auto bg-white">
       {/* 1. FAIXA SUPERIOR DE SAÚDE (6 MINI-CARDS CLICÁVEIS) */}
@@ -799,18 +892,18 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
           </div>
         </button>
 
-        {/* Sem venda (vistoria Goals 00:01 e 12:59) */}
-        <button
-          type="button"
+        {/* Sem venda (vistoria Goals com botão leve de recarregamento) */}
+        <div
+          role="button"
+          tabIndex={0}
           onClick={() => toggleQuickFilter('no_sale')}
-          title={
-            stats.latestSalesSyncedAt
-              ? `Vistoria automática de consultas no Goals (00:01 e 12:59) • Última atualização: ${new Date(
-                  stats.latestSalesSyncedAt
-                ).toLocaleString('pt-BR')}`
-              : 'Vistoria automática de consultas no Goals (diário às 00:01 e 12:59)'
-          }
-          className={`text-left p-4 rounded-2xl border transition-all cursor-pointer ${
+          onKeyDown={e => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              toggleQuickFilter('no_sale');
+            }
+          }}
+          className={`text-left p-4 rounded-2xl border transition-all cursor-pointer select-none ${
             quickFilter === 'no_sale'
               ? 'bg-orange-50 border-orange-500 ring-2 ring-orange-100 shadow-sm'
               : stats.noSale > 0
@@ -818,11 +911,30 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
               : 'bg-white border-zinc-200 hover:border-zinc-300 shadow-sm'
           }`}
         >
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-1.5">
             <span className="text-[11px] font-bold uppercase tracking-wider text-orange-700">
               Sem venda
             </span>
-            <XCircle className={`w-4 h-4 ${stats.noSale > 0 ? 'text-orange-600' : 'text-zinc-300'}`} />
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={handleTriggerSalesAudit}
+                disabled={isAuditingSales}
+                title={
+                  isAuditingSales
+                    ? 'Vistoria em andamento no Goals...'
+                    : 'Executar nova vistoria de vendas no Goals agora'
+                }
+                className={`p-1 rounded-lg transition-colors cursor-pointer ${
+                  isAuditingSales
+                    ? 'text-orange-600 bg-orange-100/80'
+                    : 'text-zinc-400 hover:text-orange-700 hover:bg-orange-100/70'
+                }`}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isAuditingSales ? 'animate-spin' : ''}`} />
+              </button>
+              <XCircle className={`w-4 h-4 ${stats.noSale > 0 ? 'text-orange-600' : 'text-zinc-300'}`} />
+            </div>
           </div>
           <div className="mt-1.5 flex items-baseline gap-2">
             <span className={`text-2xl font-black ${stats.noSale > 0 ? 'text-orange-700' : 'text-zinc-900'}`}>
@@ -831,13 +943,20 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
             <span className="text-[11px] text-zinc-600 truncate">operações sem venda</span>
           </div>
           <div className="mt-0.5 text-[10px] font-medium text-zinc-500 truncate">
-            {stats.noSale7Plus > 0
-              ? `${stats.noSale7Plus} há mais de 7 dias`
-              : stats.latestSalesSyncedAt
-              ? 'Nenhuma há +7 dias'
-              : 'Vistoria 00:01 e 12:59'}
+            {salesAuditMessage ? (
+              <span className="text-orange-700 font-semibold">{salesAuditMessage}</span>
+            ) : stats.latestSalesSyncedAt ? (
+              <>
+                {stats.noSale7Plus > 0 && (
+                  <span className="text-orange-700 font-semibold">{stats.noSale7Plus} há +7d · </span>
+                )}
+                <span>Última: {formatSalesAuditTimestamp(stats.latestSalesSyncedAt)}</span>
+              </>
+            ) : (
+              <span>Nenhuma vistoria ainda</span>
+            )}
           </div>
-        </button>
+        </div>
 
         {/* Investimento total no período + Saudáveis */}
         <button

@@ -48,4 +48,10 @@ jobs:
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
           SKIP_CPL: ${{ github.event.inputs.skip_cpl || 'false' }}
-        run: node scripts/cloud-goals-sync.mjs
+        run: |
+          if [ "$SKIP_CPL" = "true" ]; then
+            node scripts/cloud-goals-sales-sync.mjs
+          else
+            node scripts/cloud-goals-sync.mjs
+            node scripts/cloud-goals-sales-sync.mjs
+          fi

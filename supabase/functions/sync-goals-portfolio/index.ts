@@ -75,9 +75,16 @@ serve(async (req) => {
         );
       }
 
+      const isSalesOnly = payload?.workflow === "sales";
+      const targetWorkflowFile = isSalesOnly ? "sync-goals-sales.yml" : workflowFile;
+      const targetWorkflowUrl = `https://github.com/${githubRepo}/actions/workflows/${targetWorkflowFile}`;
       const skipCpl = payload?.skip_cpl === true ? "true" : "false";
+      const dispatchBody = isSalesOnly
+        ? { ref: "main" }
+        : { ref: "main", inputs: { skip_cpl: skipCpl } };
+
       const dispatchRes = await fetch(
-        `https://api.github.com/repos/${githubRepo}/actions/workflows/${workflowFile}/dispatches`,
+        `https://api.github.com/repos/${githubRepo}/actions/workflows/${targetWorkflowFile}/dispatches`,
         {
           method: "POST",
           headers: {
@@ -87,10 +94,7 @@ serve(async (req) => {
             "Content-Type": "application/json",
             "User-Agent": "DashTF-Goals-Sync",
           },
-          body: JSON.stringify({
-            ref: "main",
-            inputs: { skip_cpl: skipCpl },
-          }),
+          body: JSON.stringify(dispatchBody),
         }
       );
 
@@ -100,7 +104,7 @@ serve(async (req) => {
           {
             ok: false,
             error: `GitHub Actions recusou o disparo (HTTP ${dispatchRes.status}): ${errBody || "verifique o token GITHUB_PAT e se o workflow já foi enviado ao branch main."}`,
-            workflow_url: workflowUrl,
+            workflow_url: targetWorkflowUrl,
           },
           400
         );
@@ -109,7 +113,7 @@ serve(async (req) => {
       return jsonResponse({
         ok: true,
         triggered: true,
-        workflow_url: workflowUrl,
+        workflow_url: targetWorkflowUrl,
         triggered_at: new Date().toISOString(),
       });
     }

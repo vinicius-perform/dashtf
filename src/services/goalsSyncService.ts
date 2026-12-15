@@ -174,6 +174,46 @@ export async function triggerCloudGoalsSync(options?: {
 }
 
 /**
+ * Dispara a vistoria rápida de consultas/vendas ("Sem venda") no Goals 100% em nuvem via GitHub Actions.
+ */
+export async function triggerCloudSalesAudit(): Promise<{
+  ok: boolean;
+  workflowUrl?: string;
+  error?: string;
+}> {
+  try {
+    const { data, error } = await supabase.functions.invoke('sync-goals-portfolio', {
+      body: {
+        action: 'trigger',
+        workflow: 'sales',
+        skip_cpl: true
+      }
+    });
+
+    if (error) {
+      let detail = error.message;
+      try {
+        const ctxBody = await (error as any)?.context?.json?.();
+        if (ctxBody?.error) detail = ctxBody.error;
+      } catch {}
+      return { ok: false, error: detail || 'Falha ao iniciar vistoria de vendas em nuvem.' };
+    }
+
+    if (!data?.ok) {
+      return {
+        ok: false,
+        workflowUrl: data?.workflow_url,
+        error: data?.error || 'Não foi possível iniciar a vistoria de vendas.'
+      };
+    }
+
+    return { ok: true, workflowUrl: data.workflow_url };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Erro de rede ao acionar a vistoria em nuvem.' };
+  }
+}
+
+/**
  * Busca a última execução do Agente Sincronizador do Goals (Supabase + cache local).
  */
 export async function fetchLatestGoalsSyncRun(): Promise<GoalsSyncRun | null> {
