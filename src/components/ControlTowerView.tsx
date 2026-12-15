@@ -54,6 +54,7 @@ import {
   DEFAULT_META_CPS,
   DailySaleRecord,
   fetchAllClientConfigs,
+  fetchDailyGoalsLeadsMap,
   fetchMonthlyDailySalesMap,
   getClientConfigsCacheSync
 } from '../services/clientConfigService';
@@ -760,9 +761,15 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
             salesPollTimerRef.current = null;
           }
           setClientConfigsMap(freshConfigs);
-          fetchMonthlyDailySalesMap(true)
-            .then(dMap => setDailySalesMap(dMap))
-            .catch(() => {});
+          await Promise.all([
+            fetchMonthlyDailySalesMap(true)
+              .then(dMap => setDailySalesMap(dMap))
+              .catch(() => {}),
+            fetchDailyGoalsLeadsMap(true).catch(() => {})
+          ]);
+          try {
+            sessionStorage.removeItem(snapshotKey);
+          } catch {}
           setItems(prev => {
             const updated = prev.map(item => {
               const cfg = freshConfigs[item.id];
@@ -775,11 +782,11 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
                 sales_synced_at: cfg.sales_synced_at ?? null
               };
             });
-            saveControlTowerSnapshot(snapshotKey, updated);
             return updated;
           });
           setIsAuditingSales(false);
           setSalesAuditMessage(null);
+          loadControlTower(false);
           return;
         }
       } catch {}

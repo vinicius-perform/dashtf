@@ -45,7 +45,7 @@ const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutos de TTL (botão Atualizar limp
 const SPEND_CACHE_KEY = 'dashtf_carteira_spend_cache';
 const PERIOD_SESSION_KEY = 'dashtf_carteira_period_cache_v7';
 const BASELINE_SESSION_KEY = 'dashtf_carteira_baseline_cache_v6';
-const SNAPSHOT_SESSION_PREFIX = 'dashtf_ct_snapshot_v6_';
+const SNAPSHOT_SESSION_PREFIX = 'dashtf_ct_snapshot_v7_';
 
 export interface FetchCarteiraOptions {
   forceRefresh?: boolean;

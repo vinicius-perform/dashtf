@@ -1,16 +1,18 @@
 #!/usr/bin/env node
 /**
- * Vistoria Diária em Nuvem — Goals (EXCLUSIVAMENTE aba Vendas do Dia) -> DashTF
+ * Vistoria Diária em Nuvem — Goals (Vendas do Dia + Leads do Funil SDR) -> DashTF
  * Roda no GitHub Actions todos os dias às 00:01 e 12:59 (America/Sao_Paulo) + 1-clique no painel.
  *
  * O que faz:
  * 1. Faz login no Goals (https://goals.dottech.ai) usando GOALS_EMAIL / GOALS_PASSWORD.
- * 2. Acessa SOMENTE `Dashboard > Vendas do Dia` (`/vendas-do-dia`).
- * 3. Na sub-aba `Consultas → Por projeto`, percorre DIA A DIA do dia 1 do mês atual até hoje
- *    (ex.: 01/12 até 15/12), lendo exatamente as tabelas visíveis (respeitando "Quem aparece em consultas").
- * 4. Na sub-aba `Consultas → Sem venda`, complementa a última data de venda de projetos que ainda
- *    estão com 0 vendas no mês atual (ex.: última venda em mês anterior ou "mais de 12 meses").
- * 5. Registra cada dia (`sale_date`, `consultas`, `revenue`) em `public.goals_daily_sales`
+ * 2. Acessa SOMENTE `Dashboard > Vendas do Dia` (`/vendas-do-dia`) para a métrica de Sem Venda:
+ *    - Na sub-aba `Consultas → Por projeto`, percorre DIA A DIA do dia 1 do mês atual até hoje
+ *      (respeitando "Quem aparece em consultas").
+ *    - Na sub-aba `Consultas → Sem venda`, complementa a última data de venda de projetos com 0 vendas no mês.
+ * 3. Coleta os Leads reais dia a dia (últimos 35 dias, incluindo Ontem) de TODOS os projetos comerciais
+ *    com 100% de paridade com `Dashboard > Visão Geral > Funil de Vendas por SDR → TOTAL Leads`
+ *    (`daily_metrics.leads` somado por `project_id` + `metric_date`, mantendo projetos somente-tráfego com `leads = null`).
+ * 4. Persiste cada dia (`sale_date`, `consultas`, `revenue`, `leads`) em `public.goals_daily_sales`
  *    e atualiza `last_sale_date`, `days_without_sale`, `monthly_consultas` e `sales_synced_at`
  *    em `public.account_settings` (limpando projetos que não fazem parte da aba Vendas do Dia).
  */
@@ -81,6 +83,24 @@ function diffCalendarDays(fromIso, toIso) {
   const fromMs = Date.UTC(fy, fm - 1, fd);
   const toMs = Date.UTC(ty, tm - 1, td);
   return Math.round((toMs - fromMs) / 86400000);
+}
+
+function addDaysIso(isoDate, deltaDays) {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + deltaDays)).toISOString().slice(0, 10);
+}
+
+function listIsoDates(startIso, endIso) {
+  const out = [];
+  const [sy, sm, sd] = startIso.split('-').map(Number);
+  const [ey, em, ed] = endIso.split('-').map(Number);
+  let cur = Date.UTC(sy, sm - 1, sd);
+  const end = Date.UTC(ey, em - 1, ed);
+  while (cur <= end) {
+    out.push(new Date(cur).toISOString().slice(0, 10));
+    cur += 86400000;
+  }
+  return out;
 }
 
 /**
@@ -164,6 +184,51 @@ async function sbFetch(endpoint, options = {}) {
     data = text;
   }
   return { ok: res.ok, status: res.status, data };
+}
+
+async function sbFetchAllPaginated(endpoint) {
+  const all = [];
+  const pageSize = 1000;
+  let offset = 0;
+  while (offset < 25000) {
+    const res = await sbFetch(endpoint, {
+      headers: { Range: `${offset}-${offset + pageSize - 1}` }
+    });
+    if (!res.ok) return { ok: false, status: res.status, data: res.data, rows: all };
+    const batch = Array.isArray(res.data) ? res.data : [];
+    all.push(...batch);
+    if (batch.length < pageSize) break;
+    offset += pageSize;
+  }
+  return { ok: true, status: 200, rows: all };
+}
+
+/**
+ * Consulta paginada ao backend Supabase autenticado do próprio Goals (usando sessão viva do Playwright).
+ */
+async function goalsRestFetchPaginated(goalsAuth, path) {
+  const all = [];
+  const pageSize = 1000;
+  let offset = 0;
+  while (offset < 40000) {
+    const res = await fetch(`${goalsAuth.restBase}/${path}`, {
+      headers: {
+        apikey: goalsAuth.apikey,
+        Authorization: goalsAuth.authorization,
+        Range: `${offset}-${offset + pageSize - 1}`
+      }
+    });
+    if (!res.ok) {
+      const errTxt = await res.text();
+      throw new Error(`Goals REST ${path} retornou ${res.status}: ${errTxt.slice(0, 200)}`);
+    }
+    const batch = await res.json();
+    if (!Array.isArray(batch)) break;
+    all.push(...batch);
+    if (batch.length < pageSize) break;
+    offset += pageSize;
+  }
+  return all;
 }
 
 async function loginToGoals(page) {
@@ -315,14 +380,19 @@ async function main() {
 
   const todayIso = getTodayBrtStr();
   const [curYear, curMonth, curDay] = todayIso.split('-').map(Number);
+  const leadsSinceIso = addDaysIso(todayIso, -35);
+  const allLeadDates = listIsoDates(leadsSinceIso, todayIso);
   console.log(
-    `📅 Vistoria exclusiva em Vendas do Dia — registrando dia a dia de 01/${String(curMonth).padStart(2, '0')} até ${String(curDay).padStart(2, '0')}/${String(curMonth).padStart(2, '0')}/${curYear}...`
+    `📅 Vistoria Goals — Vendas do Dia (01/${String(curMonth).padStart(2, '0')}..${String(curDay).padStart(2, '0')}/${String(curMonth).padStart(2, '0')}/${curYear}) + Leads Funil SDR (${leadsSinceIso}..${todayIso})...`
   );
 
   // Map<pKey, { project_name: string, daily: Map<YYYY-MM-DD, { consultas: number, revenue: number }> }>
   const projectHistory = new Map();
   // Map<pKey, { project_name, last_sale_date, days_without_sale, monthly_consultas }>
   const semVendaFallback = new Map();
+  // Map<pKey, { project_name: string, dailyLeads: Map<YYYY-MM-DD, number>, totalLeads: number }>
+  const leadsByProjectKey = new Map();
+  let leadsFetchSucceeded = false;
 
   const browser = await chromium.launch({ headless: true });
   const context = await browser.newContext({
@@ -331,6 +401,23 @@ async function main() {
     timezoneId: 'America/Sao_Paulo'
   });
   const page = await context.newPage();
+
+  // Captura headers autenticados emitidos pela própria SPA do Goals ao consultar seu Supabase
+  const goalsSbAuth = { restBase: null, apikey: null, authorization: null };
+  page.on('request', req => {
+    const reqUrl = req.url();
+    if (reqUrl.includes('.supabase.co/rest/v1/')) {
+      const headers = req.headers();
+      const idx = reqUrl.indexOf('/rest/v1/');
+      if (!goalsSbAuth.restBase && idx > 0) {
+        goalsSbAuth.restBase = reqUrl.slice(0, idx + '/rest/v1'.length);
+      }
+      if (headers.apikey) goalsSbAuth.apikey = headers.apikey;
+      if (headers.authorization && headers.authorization.toLowerCase().startsWith('bearer ')) {
+        goalsSbAuth.authorization = headers.authorization;
+      }
+    }
+  });
 
   try {
     await loginToGoals(page);
@@ -450,6 +537,60 @@ async function main() {
         }
       }
     }
+
+    // 2B. Coleta Leads reais dia a dia (últimos 35 dias) com 100% de paridade com Funil de Vendas por SDR (/dashboard)
+    try {
+      if (!goalsSbAuth.restBase || !goalsSbAuth.apikey || !goalsSbAuth.authorization) {
+        console.log('📡 Acessando /dashboard para capturar sessão autenticada de Leads (Funil SDR)...');
+        await page.goto(`${GOALS_BASE}/dashboard`, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        await page.waitForTimeout(3000);
+      }
+
+      if (goalsSbAuth.restBase && goalsSbAuth.apikey && goalsSbAuth.authorization) {
+        const [goalsProjects, dailyMetricRows] = await Promise.all([
+          goalsRestFetchPaginated(goalsSbAuth, 'projects?select=id,name&is_active=eq.true&order=name.asc'),
+          goalsRestFetchPaginated(
+            goalsSbAuth,
+            `daily_metrics?select=project_id,metric_date,leads&metric_date=gte.${leadsSinceIso}&metric_date=lte.${todayIso}&order=metric_date.asc,project_id.asc`
+          )
+        ]);
+
+        const projNameById = new Map();
+        for (const p of goalsProjects) {
+          if (p?.id && p?.name) projNameById.set(String(p.id), String(p.name).trim());
+        }
+
+        const tempAgg = new Map();
+        for (const r of dailyMetricRows) {
+          const pName = projNameById.get(String(r?.project_id || ''));
+          const dateKey = r?.metric_date ? String(r.metric_date).slice(0, 10) : '';
+          const leadsVal = Math.max(0, Math.round(Number(r?.leads) || 0));
+          if (!pName || !dateKey) continue;
+          const pKey = normalizeKey(pName);
+          if (!tempAgg.has(pKey)) {
+            tempAgg.set(pKey, { project_name: pName, dailyLeads: new Map(), totalLeads: 0 });
+          }
+          const entry = tempAgg.get(pKey);
+          entry.dailyLeads.set(dateKey, (entry.dailyLeads.get(dateKey) || 0) + leadsVal);
+          entry.totalLeads += leadsVal;
+        }
+
+        // Mantém apenas projetos com funil SDR ativo (totalLeads > 0 no período), preservando somente-tráfego com leads = null
+        for (const [pKey, entry] of tempAgg.entries()) {
+          if (entry.totalLeads > 0) {
+            leadsByProjectKey.set(pKey, entry);
+          }
+        }
+        leadsFetchSucceeded = true;
+        console.log(
+          `🎯 Leads do Funil SDR coletados: ${leadsByProjectKey.size} projetos comerciais (${dailyMetricRows.length} lançamentos diários entre ${leadsSinceIso} e ${todayIso}).`
+        );
+      } else {
+        console.warn('⚠️ Não foi possível capturar credenciais da sessão do Goals para Leads; mantendo leads existentes.');
+      }
+    } catch (leadsErr) {
+      console.warn('⚠️ Aviso ao coletar Leads do Funil SDR (vendas continuam salvas normalmente):', leadsErr?.message || leadsErr);
+    }
   } finally {
     await browser.close();
   }
@@ -518,7 +659,7 @@ async function main() {
 
   const settingsRows = Array.isArray(settingsRes.data) ? settingsRes.data : [];
 
-  function findSalesMatch(row) {
+  function findMapMatch(row, targetMap) {
     const candidates = [
       row.goals_project_name,
       stripParenthetical(row.goals_project_name),
@@ -529,18 +670,18 @@ async function main() {
       .filter(Boolean);
 
     for (const key of candidates) {
-      if (consolidatedByKey.has(key)) {
-        return consolidatedByKey.get(key);
+      if (targetMap.has(key)) {
+        return targetMap.get(key);
       }
     }
 
-    // Fallback por prefixo antes de " - " (ex.: "Dr. Molino - Blefaro")
+    // Fallback por prefixo antes de " - " (ex.: "Dr. Molino - Blefaro") apenas se exato não bateu
     for (const key of candidates) {
       const prefix = key.split(' - ')[0].trim();
-      if (prefix.length >= 6 && consolidatedByKey.has(prefix)) {
-        return consolidatedByKey.get(prefix);
+      if (prefix.length >= 6 && targetMap.has(prefix)) {
+        return targetMap.get(prefix);
       }
-      for (const [k, val] of consolidatedByKey.entries()) {
+      for (const [k, val] of targetMap.entries()) {
         if (k.startsWith(`${key} - `) || key.startsWith(`${k} - `)) {
           return val;
         }
@@ -549,18 +690,36 @@ async function main() {
     return null;
   }
 
+  // Lê registros existentes em goals_daily_sales nos últimos 35 dias para preservar consultas/revenue de meses anteriores e leads em caso de falha transitória
+  const existingDailyRes = await sbFetchAllPaginated(
+    `/rest/v1/goals_daily_sales?select=account_id,sale_date,consultas,revenue,leads&sale_date=gte.${leadsSinceIso}&sale_date=lte.${todayIso}`
+  );
+  const existingDailyMap = new Map();
+  if (existingDailyRes.ok) {
+    for (const r of existingDailyRes.rows) {
+      if (!r?.account_id || !r?.sale_date) continue;
+      existingDailyMap.set(`${r.account_id}::${String(r.sale_date).slice(0, 10)}`, {
+        consultas: Number(r.consultas) || 0,
+        revenue: Number(r.revenue) || 0,
+        leads: r.leads !== null && r.leads !== undefined ? Number(r.leads) : null
+      });
+    }
+  }
+
   const nowIso = new Date().toISOString();
   let updatedCount = 0;
   let clearedCount = 0;
   let noSale3Plus = 0;
   let noSale7Plus = 0;
   let noSale14Plus = 0;
-  const dailyRowsToUpsert = [];
+  let leadsAccountsMatched = 0;
+  const dailyRowsMap = new Map();
 
   for (const row of settingsRows) {
-    const match = findSalesMatch(row);
+    const salesMatch = findMapMatch(row, consolidatedByKey);
+    const leadsMatch = leadsFetchSucceeded ? findMapMatch(row, leadsByProjectKey) : null;
 
-    if (!match) {
+    if (!salesMatch) {
       // Conta não aparece na aba Vendas do Dia -> garante que não fique com resquício de /dashboard
       if (
         row.days_without_sale !== null ||
@@ -581,58 +740,100 @@ async function main() {
         );
         if (clearRes.ok) clearedCount++;
       }
-      continue;
+    } else {
+      const patchRes = await sbFetch(
+        `/rest/v1/account_settings?account_id=eq.${encodeURIComponent(row.account_id)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            last_sale_date: salesMatch.last_sale_date || null,
+            days_without_sale: salesMatch.days_without_sale,
+            monthly_consultas: salesMatch.monthly_consultas,
+            sales_synced_at: nowIso
+          })
+        }
+      );
+
+      if (patchRes.ok) {
+        updatedCount++;
+        if (typeof salesMatch.days_without_sale === 'number' && salesMatch.days_without_sale >= 3) noSale3Plus++;
+        if (typeof salesMatch.days_without_sale === 'number' && salesMatch.days_without_sale >= 7) noSale7Plus++;
+        if (typeof salesMatch.days_without_sale === 'number' && salesMatch.days_without_sale >= 14) noSale14Plus++;
+
+        for (const d of salesMatch.daily_series) {
+          const mapKey = `${row.account_id}::${d.sale_date}`;
+          const prev = existingDailyMap.get(mapKey);
+          dailyRowsMap.set(mapKey, {
+            account_id: row.account_id,
+            goals_project_name: salesMatch.project_name,
+            sale_date: d.sale_date,
+            consultas: d.consultas,
+            revenue: d.revenue,
+            leads: leadsFetchSucceeded ? null : prev?.leads ?? null,
+            synced_at: nowIso
+          });
+        }
+      } else {
+        console.warn(`⚠️ Falha ao atualizar ${row.account_id} (${row.display_name}):`, patchRes.data);
+      }
     }
 
-    const patchRes = await sbFetch(
-      `/rest/v1/account_settings?account_id=eq.${encodeURIComponent(row.account_id)}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify({
-          last_sale_date: match.last_sale_date || null,
-          days_without_sale: match.days_without_sale,
-          monthly_consultas: match.monthly_consultas,
-          sales_synced_at: nowIso
-        })
+    // Mescla leads reais dia a dia (35 dias) de todos os projetos comerciais com Funil SDR
+    if (leadsMatch) {
+      leadsAccountsMatched++;
+      for (const dateIso of allLeadDates) {
+        const mapKey = `${row.account_id}::${dateIso}`;
+        const leadsVal = leadsMatch.dailyLeads.get(dateIso) ?? 0;
+        const existingInRun = dailyRowsMap.get(mapKey);
+        if (existingInRun) {
+          existingInRun.leads = leadsVal;
+        } else {
+          const prev = existingDailyMap.get(mapKey);
+          dailyRowsMap.set(mapKey, {
+            account_id: row.account_id,
+            goals_project_name: leadsMatch.project_name,
+            sale_date: dateIso,
+            consultas: prev ? prev.consultas : 0,
+            revenue: prev ? prev.revenue : 0,
+            leads: leadsVal,
+            synced_at: nowIso
+          });
+        }
       }
-    );
-
-    if (patchRes.ok) {
-      updatedCount++;
-      if (typeof match.days_without_sale === 'number' && match.days_without_sale >= 3) noSale3Plus++;
-      if (typeof match.days_without_sale === 'number' && match.days_without_sale >= 7) noSale7Plus++;
-      if (typeof match.days_without_sale === 'number' && match.days_without_sale >= 14) noSale14Plus++;
-
-      for (const d of match.daily_series) {
-        dailyRowsToUpsert.push({
-          account_id: row.account_id,
-          goals_project_name: match.project_name,
-          sale_date: d.sale_date,
-          consultas: d.consultas,
-          revenue: d.revenue,
-          synced_at: nowIso
-        });
-      }
-    } else {
-      console.warn(`⚠️ Falha ao atualizar ${row.account_id} (${row.display_name}):`, patchRes.data);
     }
   }
 
-  // 5. Persiste o histórico DIA A DIA (01 até hoje) na tabela public.goals_daily_sales em lotes de 200
+  const dailyRowsToUpsert = Array.from(dailyRowsMap.values());
+
+  // 5. Persiste o histórico DIA A DIA (Vendas + Leads) em public.goals_daily_sales em lotes de 200
   let dailySavedCount = 0;
   let dailyTableMissing = false;
+  let leadsColumnMissing = false;
   for (let i = 0; i < dailyRowsToUpsert.length; i += 200) {
     const chunk = dailyRowsToUpsert.slice(i, i + 200);
+    const payloadChunk = leadsColumnMissing
+      ? chunk.map(({ leads: _omit, ...rest }) => rest)
+      : chunk;
     const upRes = await sbFetch('/rest/v1/goals_daily_sales?on_conflict=account_id,sale_date', {
       method: 'POST',
       headers: { Prefer: 'resolution=merge-duplicates' },
-      body: JSON.stringify(chunk)
+      body: JSON.stringify(payloadChunk)
     });
     if (upRes.ok) {
-      dailySavedCount += chunk.length;
+      dailySavedCount += payloadChunk.length;
     } else {
       const errText = JSON.stringify(upRes.data);
-      if (errText.includes('PGRST205') || errText.includes('goals_daily_sales')) {
+      if (!leadsColumnMissing && errText.includes('leads') && (errText.includes('PGRST204') || errText.includes('column'))) {
+        leadsColumnMissing = true;
+        console.warn('⚠️ Coluna `leads` não existe em goals_daily_sales; gravando apenas consultas/revenue.');
+        const fallbackChunk = chunk.map(({ leads: _omit, ...rest }) => rest);
+        const retryRes = await sbFetch('/rest/v1/goals_daily_sales?on_conflict=account_id,sale_date', {
+          method: 'POST',
+          headers: { Prefer: 'resolution=merge-duplicates' },
+          body: JSON.stringify(fallbackChunk)
+        });
+        if (retryRes.ok) dailySavedCount += fallbackChunk.length;
+      } else if (errText.includes('PGRST205') || errText.includes('goals_daily_sales')) {
         dailyTableMissing = true;
         console.warn(
           '⚠️ Tabela public.goals_daily_sales ainda não foi criada no Supabase; account_settings atualizado normalmente.'
@@ -648,14 +849,18 @@ async function main() {
     JSON.stringify(
       {
         ok: true,
-        source: 'vendas_do_dia_only',
-        period_recorded: `${allDatesInMonth[0]}..${allDatesInMonth[allDatesInMonth.length - 1]}`,
+        source: 'vendas_do_dia_and_sdr_funnel_leads',
+        sales_period_recorded: `${allDatesInMonth[0]}..${allDatesInMonth[allDatesInMonth.length - 1]}`,
+        leads_period_recorded: `${leadsSinceIso}..${todayIso}`,
         days_inspected: allDatesInMonth.length,
         vendas_do_dia_projects: consolidatedByKey.size,
         dashtf_accounts_updated: updatedCount,
         non_vendas_do_dia_cleared: clearedCount,
+        leads_projects_found: leadsByProjectKey.size,
+        leads_accounts_matched: leadsAccountsMatched,
         daily_rows_saved: dailySavedCount,
         daily_table_missing: dailyTableMissing,
+        leads_column_missing: leadsColumnMissing,
         sem_venda_3_plus: noSale3Plus,
         sem_venda_7_plus: noSale7Plus,
         sem_venda_14_plus: noSale14Plus,

@@ -1,4 +1,4 @@
-name: Vistoria Diária Sem Venda — Goals → DashTF (00:01 e 12:59)
+name: Vistoria Diária Vendas & Leads — Goals → DashTF (00:01 e 12:59)
 
 on:
   schedule:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   audit-sales:
-    name: Vistoriar Consultas e Sem Venda no Goals
+    name: Vistoriar Vendas do Dia e Leads do Funil SDR no Goals
     runs-on: ubuntu-latest
     timeout-minutes: 10
 

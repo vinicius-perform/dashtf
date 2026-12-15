@@ -567,54 +567,6 @@ export interface DailySaleRecord {
   leads?: number | null;
 }
 
-/**
- * Baseline auditado dia a dia no Goals (Dashboard > Visão Geral > Funil de Vendas por SDR → TOTAL Leads).
- * Sobrescrito automaticamente por valores mais recentes vindos de `public.goals_daily_sales.leads` no Supabase.
- */
-const VERIFIED_GOALS_LEADS_BASELINE: Record<string, Record<string, number>> = {
-  // Dra. Samara Pighinelli (SDR: Brena Kelly) — auditado dia a dia em 15/12/2026
-  '7836217066507712': {
-    '2026-11-16': 42,
-    '2026-11-17': 21,
-    '2026-11-18': 30,
-    '2026-11-19': 25,
-    '2026-11-20': 24,
-    '2026-11-21': 34,
-    '2026-11-22': 31,
-    '2026-11-23': 37,
-    '2026-11-24': 32,
-    '2026-11-25': 27,
-    '2026-11-26': 35,
-    '2026-11-27': 42,
-    '2026-11-28': 25,
-    '2026-11-29': 18,
-    '2026-11-30': 30,
-    '2026-12-01': 76,
-    '2026-12-02': 52,
-    '2026-12-03': 66,
-    '2026-12-04': 51,
-    '2026-12-05': 52,
-    '2026-12-06': 45,
-    '2026-12-07': 27,
-    '2026-12-08': 40,
-    '2026-12-09': 24,
-    '2026-12-10': 23,
-    '2026-12-11': 17,
-    '2026-12-12': 25,
-    '2026-12-13': 21,
-    '2026-12-14': 23,
-    '2026-12-15': 0
-  }
-};
-
-function cloneVerifiedGoalsLeadsBaseline(): Record<string, Record<string, number>> {
-  const copy: Record<string, Record<string, number>> = {};
-  Object.entries(VERIFIED_GOALS_LEADS_BASELINE).forEach(([accId, days]) => {
-    copy[accId] = { ...days };
-  });
-  return copy;
-}
-
 let inMemoryDailySalesMap: Record<string, DailySaleRecord[]> | null = null;
 let lastDailySalesFetchAt = 0;
 
@@ -624,7 +576,7 @@ let inFlightGoalsLeadsPromise: Promise<Record<string, Record<string, number>>> |
 
 /**
  * Busca o histórico dia a dia de vendas/consultas do mês atual (`public.goals_daily_sales`)
- * extraído exclusivamente da aba Vendas do Dia do Goals (degrada graciosamente se a tabela ainda não existir).
+ * extraído exclusivamente da aba Vendas do Dia do Goals, com paginação para superar o teto de 1.000 linhas do PostgREST.
  */
 export async function fetchMonthlyDailySalesMap(
   force = false
@@ -643,14 +595,23 @@ export async function fetchMonthlyDailySalesMap(
   const monthStart = `${todayBr.slice(0, 7)}-01`;
 
   try {
-    const { data, error } = await supabase
-      .from('goals_daily_sales')
-      .select('account_id, sale_date, consultas, revenue')
-      .gte('sale_date', monthStart)
-      .order('sale_date', { ascending: true });
+    const grouped: Record<string, DailySaleRecord[]> = {};
+    const pageSize = 1000;
+    let offset = 0;
+    let loadedAny = false;
 
-    if (!error && Array.isArray(data)) {
-      const grouped: Record<string, DailySaleRecord[]> = {};
+    while (offset < 10000) {
+      const { data, error } = await supabase
+        .from('goals_daily_sales')
+        .select('account_id, sale_date, consultas, revenue')
+        .gte('sale_date', monthStart)
+        .order('sale_date', { ascending: true })
+        .order('account_id', { ascending: true })
+        .range(offset, offset + pageSize - 1);
+
+      if (error || !Array.isArray(data)) break;
+      loadedAny = true;
+
       data.forEach((row: any) => {
         const normId = normalizeAccountId(row.account_id);
         if (!normId || !row.sale_date) return;
@@ -661,6 +622,12 @@ export async function fetchMonthlyDailySalesMap(
           revenue: Number(row.revenue) || 0
         });
       });
+
+      if (data.length < pageSize) break;
+      offset += pageSize;
+    }
+
+    if (loadedAny) {
       inMemoryDailySalesMap = grouped;
       lastDailySalesFetchAt = Date.now();
       return grouped;
@@ -673,8 +640,8 @@ export async function fetchMonthlyDailySalesMap(
 }
 
 /**
- * Busca os leads reais dia a dia vindos do Goals (`public.goals_daily_sales.leads`),
- * cobrindo os últimos 60 dias e mesclando com os dados auditados como fallback resiliente.
+ * Busca os leads reais dia a dia vindos do Goals (`public.goals_daily_sales.leads` — Funil de Vendas por SDR)
+ * para TODOS os clientes comerciais, paginando em blocos de 1.000 linhas (últimos 62 dias).
  * Retorna `{ [normalizedAccountId]: { 'YYYY-MM-DD': leadsCount } }`.
  */
 export async function fetchDailyGoalsLeadsMap(
@@ -694,7 +661,7 @@ export async function fetchDailyGoalsLeadsMap(
   }
 
   const runFetch = async (): Promise<Record<string, Record<string, number>>> => {
-    const merged = cloneVerifiedGoalsLeadsBaseline();
+    const merged: Record<string, Record<string, number>> = {};
 
     const startDate = new Date();
     startDate.setDate(startDate.getDate() - 62);
@@ -706,15 +673,21 @@ export async function fetchDailyGoalsLeadsMap(
     }).format(startDate);
 
     try {
-      const { data, error } = await supabase
-        .from('goals_daily_sales')
-        .select('account_id, sale_date, leads')
-        .gte('sale_date', sinceIso)
-        .not('leads', 'is', null)
-        .order('sale_date', { ascending: true })
-        .limit(5000);
+      const pageSize = 1000;
+      let offset = 0;
 
-      if (!error && Array.isArray(data)) {
+      while (offset < 15000) {
+        const { data, error } = await supabase
+          .from('goals_daily_sales')
+          .select('account_id, sale_date, leads')
+          .gte('sale_date', sinceIso)
+          .not('leads', 'is', null)
+          .order('sale_date', { ascending: false })
+          .order('account_id', { ascending: true })
+          .range(offset, offset + pageSize - 1);
+
+        if (error || !Array.isArray(data)) break;
+
         data.forEach((row: any) => {
           const normId = normalizeAccountId(row.account_id);
           const dateStr = row.sale_date ? String(row.sale_date).slice(0, 10) : '';
@@ -724,9 +697,12 @@ export async function fetchDailyGoalsLeadsMap(
           if (!merged[normId]) merged[normId] = {};
           merged[normId][dateStr] = leadsNum;
         });
+
+        if (data.length < pageSize) break;
+        offset += pageSize;
       }
     } catch {
-      // Coluna `leads` ou tabela ainda não migrada no Supabase — mantém baseline verificado
+      // Coluna `leads` ou tabela indisponível — degrada silenciosamente para Meta Ads
     }
 
     inMemoryDailyGoalsLeadsMap = merged;
