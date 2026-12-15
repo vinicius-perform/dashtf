@@ -21,6 +21,9 @@ let inFlightConfigsPromise: Promise<Record<string, ClientHealthConfig>> | null =
 export function invalidateClientConfigsFreshness(): void {
   lastSupabaseConfigsFetchAt = 0;
   inFlightConfigsPromise = null;
+  lastDailySalesFetchAt = 0;
+  lastDailyGoalsLeadsFetchAt = 0;
+  inFlightGoalsLeadsPromise = null;
 }
 
 /**
@@ -561,10 +564,63 @@ export interface DailySaleRecord {
   sale_date: string;
   consultas: number;
   revenue: number;
+  leads?: number | null;
+}
+
+/**
+ * Baseline auditado dia a dia no Goals (Dashboard > Visão Geral > Funil de Vendas por SDR → TOTAL Leads).
+ * Sobrescrito automaticamente por valores mais recentes vindos de `public.goals_daily_sales.leads` no Supabase.
+ */
+const VERIFIED_GOALS_LEADS_BASELINE: Record<string, Record<string, number>> = {
+  // Dra. Samara Pighinelli (SDR: Brena Kelly) — auditado dia a dia em 15/12/2026
+  '7836217066507712': {
+    '2026-11-16': 42,
+    '2026-11-17': 21,
+    '2026-11-18': 30,
+    '2026-11-19': 25,
+    '2026-11-20': 24,
+    '2026-11-21': 34,
+    '2026-11-22': 31,
+    '2026-11-23': 37,
+    '2026-11-24': 32,
+    '2026-11-25': 27,
+    '2026-11-26': 35,
+    '2026-11-27': 42,
+    '2026-11-28': 25,
+    '2026-11-29': 18,
+    '2026-11-30': 30,
+    '2026-12-01': 76,
+    '2026-12-02': 52,
+    '2026-12-03': 66,
+    '2026-12-04': 51,
+    '2026-12-05': 52,
+    '2026-12-06': 45,
+    '2026-12-07': 27,
+    '2026-12-08': 40,
+    '2026-12-09': 24,
+    '2026-12-10': 23,
+    '2026-12-11': 17,
+    '2026-12-12': 25,
+    '2026-12-13': 21,
+    '2026-12-14': 23,
+    '2026-12-15': 0
+  }
+};
+
+function cloneVerifiedGoalsLeadsBaseline(): Record<string, Record<string, number>> {
+  const copy: Record<string, Record<string, number>> = {};
+  Object.entries(VERIFIED_GOALS_LEADS_BASELINE).forEach(([accId, days]) => {
+    copy[accId] = { ...days };
+  });
+  return copy;
 }
 
 let inMemoryDailySalesMap: Record<string, DailySaleRecord[]> | null = null;
 let lastDailySalesFetchAt = 0;
+
+let inMemoryDailyGoalsLeadsMap: Record<string, Record<string, number>> | null = null;
+let lastDailyGoalsLeadsFetchAt = 0;
+let inFlightGoalsLeadsPromise: Promise<Record<string, Record<string, number>>> | null = null;
 
 /**
  * Busca o histórico dia a dia de vendas/consultas do mês atual (`public.goals_daily_sales`)
@@ -614,4 +670,73 @@ export async function fetchMonthlyDailySalesMap(
   }
 
   return inMemoryDailySalesMap || {};
+}
+
+/**
+ * Busca os leads reais dia a dia vindos do Goals (`public.goals_daily_sales.leads`),
+ * cobrindo os últimos 60 dias e mesclando com os dados auditados como fallback resiliente.
+ * Retorna `{ [normalizedAccountId]: { 'YYYY-MM-DD': leadsCount } }`.
+ */
+export async function fetchDailyGoalsLeadsMap(
+  force = false
+): Promise<Record<string, Record<string, number>>> {
+  const now = Date.now();
+  if (
+    !force &&
+    inMemoryDailyGoalsLeadsMap &&
+    now - lastDailyGoalsLeadsFetchAt < CLIENT_CONFIGS_FRESH_TTL_MS
+  ) {
+    return inMemoryDailyGoalsLeadsMap;
+  }
+
+  if (!force && inFlightGoalsLeadsPromise) {
+    return inFlightGoalsLeadsPromise;
+  }
+
+  const runFetch = async (): Promise<Record<string, Record<string, number>>> => {
+    const merged = cloneVerifiedGoalsLeadsBaseline();
+
+    const startDate = new Date();
+    startDate.setDate(startDate.getDate() - 62);
+    const sinceIso = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(startDate);
+
+    try {
+      const { data, error } = await supabase
+        .from('goals_daily_sales')
+        .select('account_id, sale_date, leads')
+        .gte('sale_date', sinceIso)
+        .not('leads', 'is', null)
+        .order('sale_date', { ascending: true })
+        .limit(5000);
+
+      if (!error && Array.isArray(data)) {
+        data.forEach((row: any) => {
+          const normId = normalizeAccountId(row.account_id);
+          const dateStr = row.sale_date ? String(row.sale_date).slice(0, 10) : '';
+          const leadsNum =
+            row.leads !== null && row.leads !== undefined ? Math.max(0, Math.round(Number(row.leads))) : NaN;
+          if (!normId || !dateStr || isNaN(leadsNum)) return;
+          if (!merged[normId]) merged[normId] = {};
+          merged[normId][dateStr] = leadsNum;
+        });
+      }
+    } catch {
+      // Coluna `leads` ou tabela ainda não migrada no Supabase — mantém baseline verificado
+    }
+
+    inMemoryDailyGoalsLeadsMap = merged;
+    lastDailyGoalsLeadsFetchAt = Date.now();
+    return merged;
+  };
+
+  inFlightGoalsLeadsPromise = runFetch().finally(() => {
+    inFlightGoalsLeadsPromise = null;
+  });
+
+  return inFlightGoalsLeadsPromise;
 }

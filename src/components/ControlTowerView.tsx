@@ -1319,6 +1319,13 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
               .filter(d => d.consultas > 0)
               .map(d => `${d.sale_date.slice(8, 10)}/${d.sale_date.slice(5, 7)} (${d.consultas})`)
               .join(', ');
+            const isGoalsLeads = item.leads_source === 'goals';
+            const goalsLeadsDailyStr =
+              isGoalsLeads && item.goals_leads_daily && item.goals_leads_daily.length > 0
+                ? item.goals_leads_daily
+                    .map(d => `${d.date.slice(8, 10)}/${d.date.slice(5, 7)}: ${d.leads}`)
+                    .join(' · ')
+                : '';
 
             const topBarColor =
               healthLevel === 'CRITICO'
@@ -1489,11 +1496,25 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
                       )}
                     </div>
 
-                    {/* Bloco 2: Leads & CPL (somente campanhas de conversão: Leads + Leads/Contatos no site + Conversas) */}
+                    {/* Bloco 2: Leads & CPL (Leads reais do Goals quando disponível, ou campanhas de conversão da Meta) */}
                     <div
                       className="bg-zinc-50 border border-zinc-100 rounded-xl p-2.5"
                       title={
-                        (item.conversion_spend ?? 0) > 0
+                        isGoalsLeads
+                          ? `CPL Real (Leads do Goals • Funil de Vendas por SDR): ${formatCurrency(
+                              item.conversion_spend ?? 0
+                            )} ÷ ${formatNumber(item.resultsCount)} leads${
+                              goalsLeadsDailyStr ? `\nLeads dia a dia: ${goalsLeadsDailyStr}` : ''
+                            }${
+                              item.meta_results_count !== undefined
+                                ? `\nMeta Ads no período: ${formatNumber(item.meta_results_count)} conv.`
+                                : ''
+                            }${
+                              (item.profile_traffic_spend ?? 0) > 0
+                                ? `\nExclui ${formatCurrency(item.profile_traffic_spend)} de visitas ao perfil/tráfego`
+                                : ''
+                            }`
+                          : (item.conversion_spend ?? 0) > 0
                           ? `CPL exclusivo de campanhas de conversão: ${formatCurrency(item.conversion_spend)} ÷ ${formatNumber(item.resultsCount)} resultado(s)${
                               (item.leads ?? 0) > 0 && item.conversas > 0
                                 ? ` (${formatNumber(item.leads ?? 0)} leads/contatos + ${formatNumber(item.conversas)} conv.)`
@@ -1554,10 +1575,22 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
                                 ? 'conv.'
                                 : 'vis.'}
                             </span>
+                            {isGoalsLeads && (
+                              <span
+                                className="px-1 py-0.2 rounded bg-lime-100 text-lime-800 border border-lime-300 text-[8px] font-extrabold uppercase tracking-tight shrink-0"
+                                title="Leads reais do Funil de Vendas por SDR no Goals"
+                              >
+                                Goals
+                              </span>
+                            )}
                           </>
                         ) : (
                           <span className="text-zinc-400">
-                            {(item.conversion_campaigns_count ?? 0) > 0 ? '0 conv.' : 'Sem conv.'}
+                            {isGoalsLeads
+                              ? '0 leads'
+                              : (item.conversion_campaigns_count ?? 0) > 0
+                              ? '0 conv.'
+                              : 'Sem conv.'}
                           </span>
                         )}
                       </div>

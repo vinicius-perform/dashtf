@@ -19,6 +19,7 @@ import {
 } from './metaDataEngine';
 import {
   fetchAllClientConfigs,
+  fetchDailyGoalsLeadsMap,
   invalidateClientConfigsFreshness,
   DEFAULT_ALERT_DAYS_THRESHOLD,
   DEFAULT_META_CPS
@@ -44,7 +45,7 @@ const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutos de TTL (botão Atualizar limp
 const SPEND_CACHE_KEY = 'dashtf_carteira_spend_cache';
 const PERIOD_SESSION_KEY = 'dashtf_carteira_period_cache_v7';
 const BASELINE_SESSION_KEY = 'dashtf_carteira_baseline_cache_v6';
-const SNAPSHOT_SESSION_PREFIX = 'dashtf_ct_snapshot_v5_';
+const SNAPSHOT_SESSION_PREFIX = 'dashtf_ct_snapshot_v6_';
 
 export interface FetchCarteiraOptions {
   forceRefresh?: boolean;
@@ -1233,6 +1234,14 @@ function getLast7DaysPlusTodayWindow(timezone = 'America/Sao_Paulo'): {
   };
 }
 
+function countCalendarDaysInclusive(sinceIso: string, untilIso: string): number {
+  const [sy, sm, sd] = sinceIso.split('-').map(Number);
+  const [uy, um, ud] = untilIso.split('-').map(Number);
+  if (!sy || !sm || !sd || !uy || !um || !ud) return 0;
+  const diff = Math.round((Date.UTC(uy, um - 1, ud) - Date.UTC(sy, sm - 1, sd)) / 86400000);
+  return diff >= 0 ? diff + 1 : 0;
+}
+
 // ============================================================================
 // MOTOR PRINCIPAL DA TORRE DE CONTROLE (BATCH + CACHE + SAÚDE)
 // ============================================================================
@@ -1255,11 +1264,13 @@ export async function fetchCarteiraAccounts(
   const mainToken = config?.accessToken?.trim() || ADMIN_META_TOKEN;
   const extraBms = options?.extraBms ?? getBmConnectionsSync();
 
-  // 1. Reaproveita configs já carregadas pela tela ou busca com deduplicação/cache 60s
-  const clientConfigsMap =
+  // 1. Reaproveita configs já carregadas pela tela + carrega leads reais diários do Goals em paralelo
+  const [clientConfigsMap, dailyGoalsLeadsMap] = await Promise.all([
     !options?.forceRefresh && options?.clientConfigsMap && Object.keys(options.clientConfigsMap).length > 0
-      ? options.clientConfigsMap
-      : await fetchAllClientConfigs(Boolean(options?.forceRefresh));
+      ? Promise.resolve(options.clientConfigsMap)
+      : fetchAllClientConfigs(Boolean(options?.forceRefresh)),
+    fetchDailyGoalsLeadsMap(Boolean(options?.forceRefresh))
+  ]);
   const financeiroAccounts = getFinanceiroAccounts();
   let hasFinanceiroUpdates = false;
 
@@ -1639,6 +1650,41 @@ export async function fetchCarteiraAccounts(
       const consolidated = computeCampaignLevelAggregation(campaignRows, campaignMetaMap);
       spend = consolidated.totalSpend;
 
+      // 3B. Sobreposição fiel de Leads via Goals (Dashboard > Visão Geral > Funil de Vendas por SDR → TOTAL Leads)
+      const accountGoalsLeadsByDate = dailyGoalsLeadsMap[normId];
+      const goalsLeadsDaily: Array<{ date: string; leads: number }> = [];
+      let goalsLeadsTotal = 0;
+
+      if (accountGoalsLeadsByDate) {
+        Object.entries(accountGoalsLeadsByDate).forEach(([dateKey, leadsVal]) => {
+          if (dateKey >= parsedRange.since && dateKey <= parsedRange.until) {
+            goalsLeadsDaily.push({ date: dateKey, leads: leadsVal });
+            goalsLeadsTotal += leadsVal;
+          }
+        });
+        goalsLeadsDaily.sort((a, b) => a.date.localeCompare(b.date));
+      }
+
+      const isRangeTodayOnly = parsedRange.since === todayStr && parsedRange.until === todayStr;
+      const expectedRangeDays = countCalendarDaysInclusive(parsedRange.since, parsedRange.until);
+      const hasFullGoalsCoverageForPastRange =
+        !isRangeTodayOnly && expectedRangeDays > 0 && goalsLeadsDaily.length >= expectedRangeDays;
+      const useGoalsLeads = goalsLeadsTotal > 0 || hasFullGoalsCoverageForPastRange;
+
+      const effectiveLeadsSource: 'goals' | 'meta' = useGoalsLeads ? 'goals' : 'meta';
+      const effectiveResultsType: 'leads' | 'conversas' | 'visitas' | 'nenhum' = useGoalsLeads
+        ? goalsLeadsTotal > 0
+          ? 'leads'
+          : 'nenhum'
+        : consolidated.resultsType;
+      const effectiveResultsCount = useGoalsLeads ? goalsLeadsTotal : consolidated.resultsCount;
+      const effectiveLeadsCount = useGoalsLeads ? goalsLeadsTotal : consolidated.totalLeads;
+      const effectiveCpl: number | null = useGoalsLeads
+        ? goalsLeadsTotal > 0 && consolidated.conversionSpend > 0
+          ? parseFloat((consolidated.conversionSpend / goalsLeadsTotal).toFixed(2))
+          : null
+        : consolidated.cpl;
+
       // 4. Resolução de Forma de Pagamento (Override do Cliente > Detecção Automática Meta > Fallback exato por ID)
       // Vincula finAcc somente por ID exato (elimina colisões por palavras de 4 letras)
       const finAcc = financeiroAccounts.find(f => {
@@ -1776,11 +1822,11 @@ export async function fetchCarteiraAccounts(
       let statusMetaPercent: number | null = null;
       let excessoPago: number | null = null;
 
-      if (metaCpl && consolidated.cpl && metaCpl > 0) {
-        statusMetaPercent = parseFloat((((consolidated.cpl - metaCpl) / metaCpl) * 100).toFixed(1));
-        if (consolidated.cpl > metaCpl) {
+      if (metaCpl && effectiveCpl && metaCpl > 0) {
+        statusMetaPercent = parseFloat((((effectiveCpl - metaCpl) / metaCpl) * 100).toFixed(1));
+        if (effectiveCpl > metaCpl) {
           excessoPago = parseFloat(
-            ((consolidated.cpl - metaCpl) * (consolidated.resultsCount > 0 ? consolidated.resultsCount : 1)).toFixed(2)
+            ((effectiveCpl - metaCpl) * (effectiveResultsCount > 0 ? effectiveResultsCount : 1)).toFixed(2)
           );
         } else {
           excessoPago = 0;
@@ -1806,7 +1852,7 @@ export async function fetchCarteiraAccounts(
         avg_daily_spend_7d: avgDailySpend7d,
         active_campaigns_count: activeCampaignsCount,
         campaigns_loaded: campaignsLoaded,
-        cpl: consolidated.cpl,
+        cpl: effectiveCpl,
         meta_cpl: metaCpl,
         status_meta_percent: statusMetaPercent,
         cps: consolidated.cps,
@@ -1858,15 +1904,18 @@ export async function fetchCarteiraAccounts(
         active_campaigns_count: activeCampaignsCount,
         conversas: consolidated.totalConversas,
         profile_visits: consolidated.totalVisitas,
-        leads: consolidated.totalLeads,
+        leads: effectiveLeadsCount,
         followers_gained: consolidated.followersGained,
         followers_total_all: consolidated.followersTotalAll,
         followers_from_profile_campaigns: consolidated.followersFromProfileCampaigns,
         cps: consolidated.cps,
         meta_cps: metaCps,
-        resultsType: consolidated.resultsType,
-        resultsCount: consolidated.resultsCount,
-        cpl: consolidated.cpl,
+        resultsType: effectiveResultsType,
+        resultsCount: effectiveResultsCount,
+        leads_source: effectiveLeadsSource,
+        meta_results_count: consolidated.resultsCount,
+        goals_leads_daily: useGoalsLeads && goalsLeadsDaily.length > 0 ? goalsLeadsDaily : undefined,
+        cpl: effectiveCpl,
         meta_cpl: metaCpl,
         remaining_days: remainingDays,
         alert_days_threshold: alertDaysThreshold,

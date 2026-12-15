@@ -147,6 +147,9 @@ export interface MetaAccountCarteiraItem {
   meta_cps?: number | null; // Meta de CPS (padrão base R$ 5,00)
   resultsType: 'leads' | 'conversas' | 'visitas' | 'nenhum';
   resultsCount: number;
+  leads_source?: 'goals' | 'meta'; // 'goals' quando os leads vêm do Funil de Vendas por SDR do Goals
+  meta_results_count?: number; // Quantidade original de conversões da Meta para referência
+  goals_leads_daily?: Array<{ date: string; leads: number }>; // Leads dia a dia do Goals no período selecionado
   cpl: number | null; // Custo por resultado (CPL atual)
   meta_cpl: number | null; // Meta de CPL salva no Supabase
   remaining_days: number | null; // Saldo / Ritmo diário

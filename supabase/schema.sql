@@ -296,7 +296,7 @@ END $$;
 
 
 -- ============================================================================
--- TABELA 10: REGISTRO DIÁRIO DE VENDAS/CONSULTAS DO GOALS (ABA VENDAS DO DIA)
+-- TABELA 10: REGISTRO DIÁRIO DE VENDAS/CONSULTAS E LEADS DO GOALS
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS public.goals_daily_sales (
     id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
@@ -305,9 +305,12 @@ CREATE TABLE IF NOT EXISTS public.goals_daily_sales (
     sale_date DATE NOT NULL,
     consultas INTEGER NOT NULL DEFAULT 0,
     revenue NUMERIC(12, 2) DEFAULT 0,
+    leads INTEGER, -- Leads recebidos no Funil de Vendas por SDR (Dashboard > Visão Geral)
     synced_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL,
     UNIQUE(account_id, sale_date)
 );
+
+ALTER TABLE public.goals_daily_sales ADD COLUMN IF NOT EXISTS leads INTEGER;
 
 CREATE INDEX IF NOT EXISTS idx_goals_daily_sales_date ON public.goals_daily_sales(sale_date DESC);
 CREATE INDEX IF NOT EXISTS idx_goals_daily_sales_account ON public.goals_daily_sales(account_id, sale_date DESC);
