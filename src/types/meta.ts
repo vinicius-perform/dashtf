@@ -13,7 +13,10 @@ export interface HealthAlertReason {
     | 'ACCOUNT_DISABLED'
     | 'PAYMENT_UNSETTLED'
     | 'ACCOUNT_INACTIVE'
+    | 'SPEND_CAP_REACHED'
+    | 'SPEND_CAP_LOW'
     | 'ZERO_SPEND_TODAY'
+    | 'NO_ACTIVE_CAMPAIGNS'
     | 'PREPAY_CRITICAL'
     | 'PREPAY_LOW'
     | 'CPL_ABOVE_TARGET'
@@ -86,6 +89,8 @@ export interface MetaAdAccount {
   amount_spent?: number | string;
   spend_cap?: number | string;
   is_prepay_account?: boolean;
+  is_hybrid_payment?: boolean;
+  funding_source?: string;
   min_daily_budget?: number;
   funding_source_details?: MetaFundingSourceDetails;
   detected_payment_method?: DetectedPaymentMethod;
@@ -106,11 +111,16 @@ export interface MetaAccountCarteiraItem {
   business_name?: string;
   manager_name?: string | null;
   is_prepay_account: boolean;
+  is_hybrid_payment?: boolean; // Conta pós-paga (Cartão) que também possui fundos pré-pagos positivos
+  funding_source?: string;
   funding_source_details?: MetaFundingSourceDetails;
   detected_payment_method?: DetectedPaymentMethod;
   payment_mode?: PaymentModeOverride;
   payment_label?: string;
-  meta_available_balance?: number | null;
+  meta_available_balance?: number | null; // Saldo bruto informado em funding_source_details.display_string
+  net_available_balance?: number | null; // Saldo líquido real disponível para anúncios (sem imposto 12,15%)
+  spend_cap_remaining?: number | null; // Limite restante (spend_cap - amount_spent) quando spend_cap > 0
+  postpay_unpaid_balance?: number | null; // Fatura/saldo devedor em contas pós-pagas (Cartão)
   balance_source?: 'meta_display' | 'meta_spend_cap' | 'financeiro' | 'unavailable';
   balance: number; // Saldo em Reais
   amount_spent: number;

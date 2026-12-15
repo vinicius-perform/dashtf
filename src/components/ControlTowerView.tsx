@@ -318,9 +318,10 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
   }, [loadControlTower, refreshNonce]);
 
   const isPrepayLow = useCallback((item: MetaAccountCarteiraItem) => {
-    if (!item.is_prepay_account || item.balance_source === 'unavailable') return false;
+    if (!item.is_prepay_account || item.is_hybrid_payment || item.balance_source === 'unavailable') return false;
     const threshold = item.alert_days_threshold ?? DEFAULT_ALERT_DAYS_THRESHOLD;
-    if (item.balance <= 0 && ((item.active_campaigns_count ?? 0) > 0 || (item.avg_daily_spend_7d ?? 0) > 0)) {
+    const usableBal = item.net_available_balance ?? item.balance;
+    if (usableBal <= 0 && ((item.active_campaigns_count ?? 0) > 0 || (item.avg_daily_spend_7d ?? 0) > 0)) {
       return true;
     }
     return item.remaining_days !== null && item.remaining_days <= threshold;
@@ -449,27 +450,54 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
         if (item.id !== updatedCfg.account_id) return item;
 
         let nextIsPrepay = item.is_prepay_account;
+        let nextIsHybrid = Boolean(item.is_hybrid_payment);
         let nextPaymentLabel = item.payment_label;
+        let nextBalance = item.balance;
+        let nextNetBalance = item.net_available_balance ?? null;
+        let nextBalanceSource = item.balance_source;
+
         if (updatedCfg.payment_mode === 'prepay') {
           nextIsPrepay = true;
-          if (item.detected_payment_method !== 'PREPAY') nextPaymentLabel = 'Pré-pago (PIX / Boleto)';
+          nextIsHybrid = false;
+          if (item.detected_payment_method !== 'PREPAY') {
+            nextPaymentLabel = 'Pré-pago (PIX / Boleto)';
+            if (item.meta_available_balance != null) {
+              nextBalance = item.meta_available_balance;
+              nextNetBalance = item.spend_cap_remaining != null
+                ? Math.min(item.spend_cap_remaining, item.meta_available_balance)
+                : parseFloat((item.meta_available_balance * 0.8785).toFixed(2));
+              nextBalanceSource = 'meta_display';
+            } else if (item.spend_cap_remaining != null) {
+              nextBalance = item.spend_cap_remaining;
+              nextNetBalance = item.spend_cap_remaining;
+              nextBalanceSource = 'meta_spend_cap';
+            } else {
+              nextBalance = 0;
+              nextNetBalance = null;
+              nextBalanceSource = 'unavailable';
+            }
+          }
         } else if (updatedCfg.payment_mode === 'postpay') {
           nextIsPrepay = false;
+          nextIsHybrid = false;
           if (item.detected_payment_method !== 'POSTPAY') nextPaymentLabel = 'Pós-pago (Cartão)';
         } else if (item.detected_payment_method === 'PREPAY') {
           nextIsPrepay = true;
         } else if (item.detected_payment_method === 'POSTPAY') {
           nextIsPrepay = false;
+          nextIsHybrid = false;
         }
 
-        const burnRate = item.avg_daily_spend_7d || item.daily_budget || 0;
-        const nextRemainingDays = nextIsPrepay
-          ? item.balance <= 0
-            ? 0
-            : burnRate > 0
-            ? parseFloat((item.balance / burnRate).toFixed(1))
-            : 99
-          : null;
+        const burnRate = item.daily_budget || item.avg_daily_spend_7d || 0;
+        const usableBal = nextNetBalance ?? nextBalance;
+        const nextRemainingDays =
+          nextIsPrepay && nextBalanceSource !== 'unavailable'
+            ? usableBal <= 0
+              ? 0
+              : burnRate > 0
+              ? parseFloat((usableBal / burnRate).toFixed(1))
+              : 99
+            : null;
 
         const nextStatusMetaPercent =
           updatedCfg.meta_cpl && item.cpl && updatedCfg.meta_cpl > 0
@@ -481,13 +509,20 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
           account_status: item.account_status,
           disable_reason: item.disable_reason,
           is_prepay_account: nextIsPrepay,
-          balance: item.balance,
-          balance_source: item.balance_source,
+          is_hybrid_payment: nextIsHybrid,
+          balance: nextBalance,
+          net_available_balance: nextNetBalance,
+          meta_available_balance: item.meta_available_balance,
+          spend_cap: item.spend_cap,
+          spend_cap_remaining: item.spend_cap_remaining,
+          effective_burn_rate: burnRate,
+          balance_source: nextBalanceSource,
           remaining_days: nextRemainingDays,
           alert_days_threshold: updatedCfg.alert_days_threshold,
           spend_today: item.spend_today ?? 0,
           avg_daily_spend_7d: item.avg_daily_spend_7d ?? 0,
           active_campaigns_count: item.active_campaigns_count ?? 0,
+          campaigns_loaded: true,
           cpl: item.cpl,
           meta_cpl: updatedCfg.meta_cpl,
           status_meta_percent: nextStatusMetaPercent,
@@ -506,6 +541,10 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
           manager_name: updatedCfg.manager_name ?? null,
           payment_mode: updatedCfg.payment_mode,
           is_prepay_account: nextIsPrepay,
+          is_hybrid_payment: nextIsHybrid,
+          balance: nextBalance,
+          net_available_balance: nextNetBalance,
+          balance_source: nextBalanceSource,
           payment_label: nextPaymentLabel,
           remaining_days: nextRemainingDays,
           alert_days_threshold: updatedCfg.alert_days_threshold,
@@ -1162,7 +1201,7 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
                       </button>
                     </div>
 
-                    {/* Bloco 3: Seguidores & CPS */}
+                    {/* Bloco 3: Seguidores & CPS (CPS calculado apenas em campanhas dedicadas de perfil/seguidores) */}
                     <div
                       className="bg-zinc-50 border border-zinc-100 rounded-xl p-2.5"
                       title={
@@ -1173,7 +1212,7 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
                                 : ''
                             } • Base: ${formatCurrency(effectiveMetaCps)}`
                           : (item.followers_gained ?? 0) > 0
-                          ? `Seguidores totais gerados na conta (${formatNumber(item.followers_gained ?? 0)} seg.) • Base: ${formatCurrency(effectiveMetaCps)}`
+                          ? `${formatNumber(item.followers_gained ?? 0)} seguidores bônus vindos de campanhas de conversão (sem campanha dedicada de perfil/seguidores para calcular CPS)`
                           : `Nenhum seguidor atribuído pela Meta no período • Base: ${formatCurrency(effectiveMetaCps)}`
                       }
                     >
@@ -1189,7 +1228,7 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
                             : 'text-zinc-950'
                         }`}
                       >
-                        {(item.followers_gained ?? 0) > 0 && item.cps != null
+                        {item.followers_from_profile_campaigns && item.cps != null
                           ? formatCurrency(item.cps)
                           : '—'}
                       </div>
@@ -1211,21 +1250,35 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
                         className="text-[10px] text-zinc-400 hover:text-zinc-900 font-medium transition-colors truncate block cursor-pointer"
                         title="Clique para ajustar a meta de CPS deste cliente"
                       >
-                        Base: {formatCurrency(effectiveMetaCps)}
+                        {item.followers_from_profile_campaigns
+                          ? `Base: ${formatCurrency(effectiveMetaCps)}`
+                          : (item.followers_gained ?? 0) > 0
+                          ? 'Sem camp. perfil'
+                          : `Base: ${formatCurrency(effectiveMetaCps)}`}
                       </button>
                     </div>
                   </div>
 
-                  {/* FAIXA DE PAGAMENTO & SALDO PRÉ-PAGO */}
+                  {/* FAIXA DE PAGAMENTO & SALDO PRÉ-PAGO / CARTÃO */}
                   {item.is_prepay_account ? (
                     <div
                       className={`rounded-xl p-3 border space-y-2 ${
-                        prepayCritical
+                        !item.is_hybrid_payment && prepayCritical
                           ? 'bg-red-50/70 border-red-200'
-                          : prepayWarn
+                          : !item.is_hybrid_payment && prepayWarn
                           ? 'bg-amber-50/70 border-amber-200'
                           : 'bg-zinc-50 border-zinc-200/80'
                       }`}
+                      title={
+                        `Vistoria Meta: ${item.funding_source_details?.display_string || item.payment_label || 'Pré-pago'}` +
+                        (item.net_available_balance != null
+                          ? ` • Líq. p/ anúncios: ${formatCurrency(item.net_available_balance)}`
+                          : '') +
+                        ((item.spend_cap ?? 0) > 0
+                          ? ` • Limite conta: ${formatCurrency(item.spend_cap)} (gasto: ${formatCurrency(item.amount_spent)})`
+                          : '') +
+                        ` • Ritmo: ${formatCurrency(item.daily_budget)}/dia • Campanhas ativas: ${item.active_campaigns_count ?? 0}`
+                      }
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md bg-amber-100/90 text-amber-900 border border-amber-200">
@@ -1233,7 +1286,7 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
                           <span>{item.payment_label || 'Pré-pago (PIX/Boleto)'}</span>
                         </span>
 
-                        {(prepayCritical || prepayWarn) && (
+                        {!item.is_hybrid_payment && (prepayCritical || prepayWarn) && (
                           <button
                             type="button"
                             onClick={() => handleCopyRechargeMessage(item)}
@@ -1264,25 +1317,26 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
                             Saldo: <strong className="text-zinc-700 font-bold">Não liberado pela BM</strong>
                           </span>
                         ) : (
-                          <span
-                            className="text-zinc-600"
-                            title={
-                              item.balance_source === 'meta_spend_cap'
-                                ? 'Saldo líquido restante na Meta (limite de gastos - valor gasto)'
-                                : 'Saldo disponível lido diretamente na Meta'
-                            }
-                          >
+                          <span className="text-zinc-600 truncate">
                             {item.balance_source === 'meta_spend_cap' ? 'Saldo líq.: ' : 'Saldo: '}
                             <strong className="text-zinc-950 font-extrabold">{formatCurrency(item.balance)}</strong>
+                            {item.balance_source === 'meta_display' &&
+                              item.net_available_balance != null &&
+                              item.balance > 0 &&
+                              Math.abs(item.balance - item.net_available_balance) >= 1 && (
+                                <span className="text-[10px] text-zinc-400 ml-1">
+                                  (líq. {formatCurrency(item.net_available_balance)})
+                                </span>
+                              )}
                           </span>
                         )}
                         <span
-                          className={`font-extrabold ${
+                          className={`font-extrabold shrink-0 ${
                             item.balance_source === 'unavailable'
                               ? 'text-zinc-400 text-[11px]'
-                              : prepayCritical
+                              : !item.is_hybrid_payment && prepayCritical
                               ? 'text-red-600'
-                              : prepayWarn
+                              : !item.is_hybrid_payment && prepayWarn
                               ? 'text-amber-700'
                               : 'text-emerald-600'
                           }`}
@@ -1302,9 +1356,9 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
                       <div className="w-full bg-zinc-200/80 rounded-full h-1.5 overflow-hidden">
                         <div
                           className={`h-full rounded-full transition-all duration-500 ${
-                            prepayCritical
+                            !item.is_hybrid_payment && prepayCritical
                               ? 'bg-red-500'
-                              : prepayWarn
+                              : !item.is_hybrid_payment && prepayWarn
                               ? 'bg-amber-500'
                               : 'bg-emerald-500'
                           }`}
@@ -1321,17 +1375,52 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
                       </div>
                     </div>
                   ) : (
-                    <div className="rounded-xl px-3 py-2.5 bg-sky-50/50 border border-sky-200/70 flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-sky-900">
+                    <div
+                      className={`rounded-xl px-3 py-2.5 border flex items-center justify-between gap-2 ${
+                        item.account_status === 3 ||
+                        (item.spend_cap_remaining !== null &&
+                          item.spend_cap_remaining !== undefined &&
+                          item.spend_cap_remaining <= 1)
+                          ? 'bg-red-50/70 border-red-200'
+                          : 'bg-sky-50/50 border-sky-200/70'
+                      }`}
+                      title={
+                        `Vistoria Meta: ${item.funding_source_details?.display_string || item.payment_label || 'Pós-pago (Cartão)'}` +
+                        (item.postpay_unpaid_balance && item.postpay_unpaid_balance > 0
+                          ? ` • Fatura atual: ${formatCurrency(item.postpay_unpaid_balance)}`
+                          : '') +
+                        ((item.spend_cap ?? 0) > 0 && item.spend_cap_remaining != null
+                          ? ` • Limite restante: ${formatCurrency(item.spend_cap_remaining)} de ${formatCurrency(item.spend_cap)}`
+                          : '') +
+                        (!item.funding_source_details
+                          ? ' • (Detalhes do cartão não liberados pela BM; confirmado como pós-pago pela Meta)'
+                          : '') +
+                        ` • Campanhas ativas: ${item.active_campaigns_count ?? 0}`
+                      }
+                    >
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-sky-900 min-w-0">
                         <CreditCard className="w-3.5 h-3.5 text-sky-600 shrink-0" />
                         <span className="truncate">{item.payment_label || 'Pós-pago (Cartão)'}</span>
                       </span>
                       <span
                         className={`text-[10px] font-semibold shrink-0 ${
-                          item.account_status === 3 ? 'text-red-600 font-bold' : 'text-sky-700/80'
+                          item.account_status === 3 ||
+                          (item.spend_cap_remaining !== null &&
+                            item.spend_cap_remaining !== undefined &&
+                            item.spend_cap_remaining <= 1)
+                            ? 'text-red-600 font-bold'
+                            : 'text-sky-700/80'
                         }`}
                       >
-                        {item.account_status === 3 ? 'Cobrança pendente' : 'Automático'}
+                        {item.account_status === 3
+                          ? item.postpay_unpaid_balance && item.postpay_unpaid_balance > 0
+                            ? `Pendente: ${formatCurrency(item.postpay_unpaid_balance)}`
+                            : 'Cobrança pendente'
+                          : (item.spend_cap ?? 0) > 0 && item.spend_cap_remaining != null
+                          ? item.spend_cap_remaining <= 1
+                            ? 'Limite atingido'
+                            : `Limite: ${formatCurrency(item.spend_cap_remaining)}`
+                          : 'Automático'}
                       </span>
                     </div>
                   )}
@@ -1370,11 +1459,11 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
         <div className="flex flex-wrap items-center gap-4">
           <span className="flex items-center gap-1.5">
             <span className="w-2 h-2 rounded-full bg-red-500" />
-            <span>Crítico (desativada, pendente, R$ 0 hoje ou saldo ≤ 1,5d)</span>
+            <span>Crítico (desativada, pendente, limite atingido, R$ 0 hoje com camp. ativa ou saldo ≤ 1,5d)</span>
           </span>
           <span className="flex items-center gap-1.5">
             <span className="w-2 h-2 rounded-full bg-amber-400" />
-            <span>Atenção (saldo baixo ou CPL acima da meta)</span>
+            <span>Atenção (saldo/limite baixo, 0 camp. ativas ou CPL acima da meta)</span>
           </span>
           <span className="flex items-center gap-1.5">
             <span className="w-2 h-2 rounded-full bg-emerald-500" />

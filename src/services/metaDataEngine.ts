@@ -20,7 +20,7 @@ export const GRAPH_API_BASE = 'https://graph.facebook.com/v19.0';
 export const DEFAULT_API_VERSION = 'v19.0';
 
 const AD_ACCOUNT_CORE_FIELDS =
-  'id,name,account_id,account_status,disable_reason,currency,timezone_name,balance,amount_spent,spend_cap,is_prepay_account,min_daily_budget,funding_source_details{id,display_string,type}';
+  'id,name,account_id,account_status,disable_reason,currency,timezone_name,balance,amount_spent,spend_cap,is_prepay_account,min_daily_budget,funding_source,funding_source_details{id,display_string,type}';
 const AD_ACCOUNT_LEGACY_FIELDS =
   'id,name,account_id,account_status,currency,timezone_name,balance,amount_spent,spend_cap,is_prepay_account,min_daily_budget';
 const AD_ACCOUNT_MINIMAL_FIELDS =
@@ -97,10 +97,12 @@ export function parseAvailableBalanceFromDisplayString(
  */
 export function detectPaymentMethod(rawAccount: {
   is_prepay_account?: boolean | null;
+  funding_source?: string | null;
   funding_source_details?: MetaFundingSourceDetails | null;
 }): {
   detected_payment_method: DetectedPaymentMethod;
   is_prepay_account: boolean;
+  is_hybrid_payment: boolean;
   payment_label: string;
   meta_available_balance: number | null;
 } {
@@ -117,16 +119,39 @@ export function detectPaymentMethod(rawAccount: {
       display
     );
 
-  // 1. Pré-pago explícito pela fonte de pagamento ativa (type 20 = Stored Balance, 15 = Depósito, ou string pré-paga sem cartão)
-  if (type === 20 || type === 15 || (hasPrepayKeywords && !hasCardKeywords)) {
+  // 1. Pré-pago ou carteira de saldo (type 20 = Stored Balance, 15 = Depósito, 21 = PIX/Carteira local, ou string pré-paga sem cartão)
+  if (type === 20 || type === 15 || type === 21 || (hasPrepayKeywords && !hasCardKeywords)) {
     const metaAvailableBalance = parseAvailableBalanceFromDisplayString(
       display,
-      type === 20 || type === 15
+      type === 20 || type === 15 || type === 21
     );
+
+    // Conta Híbrida / Pós-paga com carteira pré-paga secundária (is_prepay_account === false na Meta):
+    // - Se o saldo pré-pago está zerado (R$ 0) ou ausente, ela está operando 100% no Cartão (Pós-pago)!
+    // - Se o saldo pré-pago é positivo (> R$ 0), mostra "Híbrido (Saldo + Cartão)" sem disparar alerta crítico ao zerar.
+    if (rawAccount?.is_prepay_account === false) {
+      if (metaAvailableBalance !== null && metaAvailableBalance > 0) {
+        return {
+          detected_payment_method: 'PREPAY',
+          is_prepay_account: true,
+          is_hybrid_payment: true,
+          payment_label: 'Híbrido (Saldo + Cartão)',
+          meta_available_balance: metaAvailableBalance
+        };
+      }
+      return {
+        detected_payment_method: 'POSTPAY',
+        is_prepay_account: false,
+        is_hybrid_payment: false,
+        payment_label: 'Pós-pago (Cartão)',
+        meta_available_balance: null
+      };
+    }
+
     let label = 'Pré-pago (PIX / Boleto)';
     if (/pix/i.test(display) && /boleto/i.test(display)) {
       label = 'Pré-pago (PIX / Boleto)';
-    } else if (/pix/i.test(display)) {
+    } else if (/pix/i.test(display) || type === 21) {
       label = 'Pré-pago (PIX)';
     } else if (/boleto/i.test(display)) {
       label = 'Pré-pago (Boleto)';
@@ -137,6 +162,7 @@ export function detectPaymentMethod(rawAccount: {
     return {
       detected_payment_method: 'PREPAY',
       is_prepay_account: true,
+      is_hybrid_payment: false,
       payment_label: label,
       meta_available_balance: metaAvailableBalance
     };
@@ -179,16 +205,18 @@ export function detectPaymentMethod(rawAccount: {
     return {
       detected_payment_method: 'POSTPAY',
       is_prepay_account: false,
+      is_hybrid_payment: false,
       payment_label: label,
       meta_available_balance: null
     };
   }
 
-  // 3. Fallback quando a BM não retornou funding_source_details: usa a flag booleana da Meta
+  // 3. Fallback quando a BM não retornou funding_source_details: usa a flag booleana nativa da Meta
   if (rawAccount?.is_prepay_account === true) {
     return {
       detected_payment_method: 'PREPAY',
       is_prepay_account: true,
+      is_hybrid_payment: false,
       payment_label: 'Pré-pago (PIX / Boleto)',
       meta_available_balance: null
     };
@@ -198,6 +226,7 @@ export function detectPaymentMethod(rawAccount: {
     return {
       detected_payment_method: 'POSTPAY',
       is_prepay_account: false,
+      is_hybrid_payment: false,
       payment_label: 'Pós-pago (Cartão)',
       meta_available_balance: null
     };
@@ -206,6 +235,7 @@ export function detectPaymentMethod(rawAccount: {
   return {
     detected_payment_method: 'UNKNOWN',
     is_prepay_account: false,
+    is_hybrid_payment: false,
     payment_label: 'Não identificado',
     meta_available_balance: null
   };
@@ -281,6 +311,8 @@ function mapRawMetaAdAccount(
     amount_spent: acc.amount_spent !== undefined ? parseFloat(acc.amount_spent) / 100 : 0,
     spend_cap: acc.spend_cap !== undefined ? parseFloat(acc.spend_cap) / 100 : 0,
     is_prepay_account: payment.is_prepay_account,
+    is_hybrid_payment: payment.is_hybrid_payment,
+    funding_source: acc.funding_source || undefined,
     min_daily_budget: acc.min_daily_budget !== undefined ? parseFloat(acc.min_daily_budget) / 100 : 0,
     funding_source_details: acc.funding_source_details || undefined,
     detected_payment_method: payment.detected_payment_method,

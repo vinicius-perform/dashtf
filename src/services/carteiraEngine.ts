@@ -30,8 +30,7 @@ import {
 import {
   getFinanceiroAccounts,
   saveFinanceiroAccounts,
-  DEFAULT_META_TAX_PERCENT,
-  isAccountMarkedPrepay
+  DEFAULT_META_TAX_PERCENT
 } from './financeiroService';
 import { getDateInAccountTimezone } from '../utils/timezone';
 
@@ -43,9 +42,9 @@ const WORKER_PACE_MS = 30; // Espaçamento suave apenas após chamadas reais à 
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutos de TTL (botão Atualizar limpa imediatamente)
 
 const SPEND_CACHE_KEY = 'dashtf_carteira_spend_cache';
-const PERIOD_SESSION_KEY = 'dashtf_carteira_period_cache_v6';
-const BASELINE_SESSION_KEY = 'dashtf_carteira_baseline_cache_v5';
-const SNAPSHOT_SESSION_PREFIX = 'dashtf_ct_snapshot_v3_';
+const PERIOD_SESSION_KEY = 'dashtf_carteira_period_cache_v7';
+const BASELINE_SESSION_KEY = 'dashtf_carteira_baseline_cache_v6';
+const SNAPSHOT_SESSION_PREFIX = 'dashtf_ct_snapshot_v4_';
 
 export interface FetchCarteiraOptions {
   forceRefresh?: boolean;
@@ -85,8 +84,11 @@ interface PeriodInsightCached {
 interface AccountBaselineCached {
   spendToday: number;
   avgDailySpend7d: number;
+  activeDaysSpend7d: number;
+  daysWithSpend7d: number;
   activeCampaignsCount: number;
   activeDailyBudget: number;
+  campaignsLoaded: boolean;
   campaignMetaMap: Record<string, CampaignMetaInfo>;
   freshAccountMeta?: Partial<MetaAdAccount>;
   fetchedAt: number;
@@ -795,11 +797,13 @@ export function classifyCampaignForCpl(
     };
   }
 
-  // 3. Caso especial: OUTCOME_ENGAGEMENT (na Meta ODAX pode ser Mensagens/WhatsApp/Direct OU Engajamento/Vídeo)
+  // 3. Caso especial: OUTCOME_ENGAGEMENT (na Meta ODAX pode ser Mensagens/WhatsApp/Direct OU Engajamento/Vídeo/Seguidores)
   if (objective === 'OUTCOME_ENGAGEMENT' || !objective) {
     const metrics = extractConsolidatedMetrics(row.actions || [], row.conversions || []);
     const looksLikeProfileOrAwareness =
-      /visita|perfil|seguidor|turbinar|impulsionar|alcance|reconhecimento|video\s*view|\bvv\b/i.test(campName) &&
+      /visita|perfil|seguidor|crescimento|engajamento|distribui|aquecimento|autoridade|branding|turbinar|impulsionar|alcance|reconhecimento|reels|curtida|tf\/ig|traf\/ig|tr[aá]fego|video\s*view|\bvv\b/i.test(
+        campName
+      ) &&
       !/lead|mensag|wpp|whats|direct|convers[aã]o|\bconv\b|rmkt|capt|agend|contato|site/i.test(campName);
 
     if (looksLikeProfileOrAwareness) {
@@ -859,7 +863,6 @@ function computeCampaignLevelAggregation(
   let totalVisitasAll = 0;
 
   let totalFollowersAll = 0;
-  let allFollowersSpend = 0;
 
   for (const row of campaignRows) {
     const rowSpend = row.spend || 0;
@@ -880,7 +883,6 @@ function computeCampaignLevelAggregation(
 
     if (rowFollowers > 0) {
       totalFollowersAll += rowFollowers;
-      allFollowersSpend += rowSpend;
     }
 
     const meta = campaignMetaMap[row.campaign_id];
@@ -922,14 +924,11 @@ function computeCampaignLevelAggregation(
       ? parseFloat((conversionSpend / totalConversionResults).toFixed(2))
       : null;
 
-  // Seguidores + CPS: usa campanhas dedicadas de Perfil/Seguidores quando houver seguidores nelas;
-  // caso contrário (conta sem campanha dedicada de perfil), usa o total de seguidores da conta.
+  // Seguidores + CPS: calcula CPS SOMENTE sobre campanhas de Perfil/Seguidores (nunca divide gasto de Leads/Conversão pelos seguidores bônus!).
   const followersFromProfileCampaigns = profileTrafficSpend > 0 && profileTrafficFollowers > 0;
   const followersGained = followersFromProfileCampaigns ? profileTrafficFollowers : totalFollowersAll;
   const cps = followersFromProfileCampaigns
     ? parseFloat((profileTrafficSpend / profileTrafficFollowers).toFixed(2))
-    : totalFollowersAll > 0 && allFollowersSpend > 0
-    ? parseFloat((allFollowersSpend / totalFollowersAll).toFixed(2))
     : null;
 
   return {
@@ -957,13 +956,20 @@ export function evaluateAccountHealth(item: {
   account_status: number;
   disable_reason?: number;
   is_prepay_account: boolean;
+  is_hybrid_payment?: boolean;
   balance: number;
+  net_available_balance?: number | null;
+  meta_available_balance?: number | null;
+  spend_cap?: number;
+  spend_cap_remaining?: number | null;
+  effective_burn_rate?: number;
   balance_source?: 'meta_display' | 'meta_spend_cap' | 'financeiro' | 'unavailable';
   remaining_days: number | null;
   alert_days_threshold: number;
   spend_today: number;
   avg_daily_spend_7d: number;
   active_campaigns_count: number;
+  campaigns_loaded?: boolean;
   cpl: number | null;
   meta_cpl: number | null;
   status_meta_percent: number | null;
@@ -980,6 +986,8 @@ export function evaluateAccountHealth(item: {
 } {
   const reasons: HealthAlertReason[] = [];
   const statusInfo = getAccountStatusInfo(item.account_status, item.disable_reason);
+  const threshold = item.alert_days_threshold || DEFAULT_ALERT_DAYS_THRESHOLD;
+  const burnRate = item.effective_burn_rate ?? item.avg_daily_spend_7d ?? 0;
 
   // 1. Status real da conta na Meta (Desativada / Pagamento Pendente / Revisão)
   if ([2, 100, 101, 202].includes(item.account_status)) {
@@ -1005,10 +1013,58 @@ export function evaluateAccountHealth(item: {
     });
   }
 
-  // 2. Saldo Pré-pago Crítico ou Baixo (só dispara se a Meta liberou o saldo real)
-  const threshold = item.alert_days_threshold || DEFAULT_ALERT_DAYS_THRESHOLD;
-  if (item.is_prepay_account && item.account_status === 1 && item.balance_source !== 'unavailable') {
-    if (item.balance <= 0 && (item.active_campaigns_count > 0 || item.avg_daily_spend_7d > 0)) {
+  // 2. Limite de Gastos da Conta (spend_cap) atingido ou acabando (Pós-pago Cartão ou Pré-pago travado no cap)
+  if (
+    item.account_status === 1 &&
+    (item.spend_cap ?? 0) > 0 &&
+    item.spend_cap_remaining !== null &&
+    item.spend_cap_remaining !== undefined
+  ) {
+    const isPrepayCapBlockedWithFunds =
+      item.is_prepay_account &&
+      item.spend_cap_remaining <= 1 &&
+      (item.meta_available_balance ?? 0) > 10;
+
+    if (!item.is_prepay_account) {
+      if (
+        item.spend_cap_remaining <= 1 &&
+        (item.active_campaigns_count > 0 || item.avg_daily_spend_7d > 0)
+      ) {
+        reasons.push({
+          code: 'SPEND_CAP_REACHED',
+          level: 'CRITICO',
+          label: 'Limite da conta atingido',
+          detail: 'Limite de gastos da conta (spend_cap) atingido na Meta. Aumentar ou remover o limite para retomar entrega.'
+        });
+      } else if (burnRate > 0 && item.spend_cap_remaining / burnRate <= threshold) {
+        const capDays = item.spend_cap_remaining / burnRate;
+        reasons.push({
+          code: 'SPEND_CAP_LOW',
+          level: 'ATENCAO',
+          label: `Limite acabando (~${capDays.toFixed(1)}d)`,
+          detail: `Restam R$ ${item.spend_cap_remaining.toFixed(2)} no limite de gastos da conta.`
+        });
+      }
+    } else if (isPrepayCapBlockedWithFunds) {
+      reasons.push({
+        code: 'SPEND_CAP_REACHED',
+        level: 'CRITICO',
+        label: 'Limite da conta atingido',
+        detail: `Há saldo bruto (R$ ${(item.meta_available_balance ?? 0).toFixed(2)}), mas o limite de gastos (spend_cap) zerou o saldo utilizável.`
+      });
+    }
+  }
+
+  // 3. Saldo Pré-pago Crítico ou Baixo (ignora contas Híbridas com cartão de backup e contas sem permissão financeira)
+  const effectivePrepayBalance = item.net_available_balance ?? item.balance;
+  if (
+    item.is_prepay_account &&
+    !item.is_hybrid_payment &&
+    item.account_status === 1 &&
+    item.balance_source !== 'unavailable' &&
+    !reasons.some(r => r.code === 'SPEND_CAP_REACHED')
+  ) {
+    if (effectivePrepayBalance <= 0 && (item.active_campaigns_count > 0 || item.avg_daily_spend_7d > 0)) {
       reasons.push({
         code: 'PREPAY_CRITICAL',
         level: 'CRITICO',
@@ -1020,37 +1076,47 @@ export function evaluateAccountHealth(item: {
         code: 'PREPAY_CRITICAL',
         level: 'CRITICO',
         label: `Saldo crítico (~${item.remaining_days.toFixed(1)}d)`,
-        detail: `Restam R$ ${item.balance.toFixed(2)} no ritmo atual.`
+        detail: `Restam R$ ${effectivePrepayBalance.toFixed(2)} líquidos para anúncios no ritmo atual.`
       });
     } else if (item.remaining_days !== null && item.remaining_days <= threshold) {
       reasons.push({
         code: 'PREPAY_LOW',
         level: 'ATENCAO',
         label: `Saldo baixo (~${item.remaining_days.toFixed(1)}d)`,
-        detail: `Abaixo do limite configurado de ${threshold} dias.`
+        detail: `Restam R$ ${effectivePrepayBalance.toFixed(2)} líquidos (abaixo do limite de ${threshold} dias).`
       });
     }
   }
 
-  // 3. Conta ativa com gasto R$ 0 hoje (tendo campanhas ativas ou gasto recente nos últimos 7d)
-  if (
-    item.account_status === 1 &&
-    item.spend_today <= 0 &&
-    !item.sync_error &&
-    (item.active_campaigns_count > 0 || item.avg_daily_spend_7d > 0)
-  ) {
-    reasons.push({
-      code: 'ZERO_SPEND_TODAY',
-      level: 'CRITICO',
-      label: 'Sem entrega hoje (R$ 0)',
-      detail:
-        item.active_campaigns_count > 0
-          ? `${item.active_campaigns_count} campanha(s) ativa(s) sem gasto registrado hoje.`
-          : 'Conta com gasto nos últimos 7 dias está zerada hoje.'
-    });
+  // 4. Conta ativa com gasto R$ 0 hoje:
+  // - CRÍTICO se há campanha(s) ATIVA(s) sem veicular hoje
+  // - ATENÇÃO se todas as campanhas estão PAUSADAS (0 ativas), mas houve gasto nos últimos 7d
+  if (item.account_status === 1 && item.spend_today <= 0 && !item.sync_error) {
+    if (item.active_campaigns_count > 0) {
+      reasons.push({
+        code: 'ZERO_SPEND_TODAY',
+        level: 'CRITICO',
+        label: 'Sem entrega hoje (R$ 0)',
+        detail: `${item.active_campaigns_count} campanha(s) ativa(s) sem gasto registrado hoje.`
+      });
+    } else if (item.campaigns_loaded && item.avg_daily_spend_7d > 0) {
+      reasons.push({
+        code: 'NO_ACTIVE_CAMPAIGNS',
+        level: 'ATENCAO',
+        label: '0 campanhas ativas',
+        detail: `Todas as campanhas estão pausadas no momento (média de R$ ${item.avg_daily_spend_7d.toFixed(2)}/dia nos últimos 7d).`
+      });
+    } else if (!item.campaigns_loaded && item.avg_daily_spend_7d > 0) {
+      reasons.push({
+        code: 'ZERO_SPEND_TODAY',
+        level: 'CRITICO',
+        label: 'Sem entrega hoje (R$ 0)',
+        detail: 'Conta com gasto nos últimos 7 dias está zerada hoje.'
+      });
+    }
   }
 
-  // 4. CPL acima da meta cadastrada
+  // 5. CPL acima da meta cadastrada
   if (
     item.meta_cpl !== null &&
     item.meta_cpl > 0 &&
@@ -1066,9 +1132,9 @@ export function evaluateAccountHealth(item: {
     });
   }
 
-  // 5. CPS (Custo por Seguidor) é apenas informativo — não altera o semáforo de saúde (Atenção/Crítico) nem o score de prioridade.
+  // 6. CPS (Custo por Seguidor) é apenas informativo — não altera o semáforo de saúde (Atenção/Crítico) nem o score de prioridade.
 
-  // 6. Erro de permissão/sincronização
+  // 7. Erro de permissão/sincronização
   if (item.sync_error) {
     reasons.push({
       code: 'SYNC_ERROR',
@@ -1091,6 +1157,9 @@ export function evaluateAccountHealth(item: {
     if (reasons.some(r => r.code === 'ACCOUNT_DISABLED' || r.code === 'PAYMENT_UNSETTLED')) {
       health_score += 400;
     }
+    if (reasons.some(r => r.code === 'SPEND_CAP_REACHED')) {
+      health_score += 350;
+    }
     if (reasons.some(r => r.code === 'PREPAY_CRITICAL')) {
       health_score += 300 + Math.max(0, 20 - (item.remaining_days ?? 0) * 10);
     }
@@ -1103,17 +1172,14 @@ export function evaluateAccountHealth(item: {
   } else if (hasWarning) {
     health_level = 'ATENCAO';
     health_score = 500;
-    if (reasons.some(r => r.code === 'PREPAY_LOW')) {
+    if (reasons.some(r => r.code === 'PREPAY_LOW' || r.code === 'SPEND_CAP_LOW')) {
       health_score += 200 + Math.max(0, 50 - (item.remaining_days ?? 5) * 10);
     }
-    if (reasons.some(r => r.code === 'ACCOUNT_INACTIVE')) {
+    if (reasons.some(r => r.code === 'ACCOUNT_INACTIVE' || r.code === 'NO_ACTIVE_CAMPAIGNS')) {
       health_score += 150;
     }
     if (reasons.some(r => r.code === 'CPL_ABOVE_TARGET')) {
       health_score += 100 + Math.min(99, Math.max(0, item.status_meta_percent ?? 0));
-    }
-    if (reasons.some(r => r.code === 'CPS_ABOVE_TARGET')) {
-      health_score += 70;
     }
     if (reasons.some(r => r.code === 'SYNC_ERROR')) {
       health_score += 40;
@@ -1165,15 +1231,6 @@ function getLast7DaysPlusTodayWindow(timezone = 'America/Sao_Paulo'): {
     until: todayInfo.dateStr,
     todayStr: todayInfo.dateStr
   };
-}
-
-function isMonthlyLikeRange(dateRange?: any): boolean {
-  if (!dateRange?.startDate || !dateRange?.endDate) return false;
-  if (dateRange.startDate.endsWith('-01')) return true;
-  const start = new Date(`${dateRange.startDate}T00:00:00`).getTime();
-  const end = new Date(`${dateRange.endDate}T00:00:00`).getTime();
-  const diffDays = (end - start) / (1000 * 60 * 60 * 24);
-  return diffDays >= 20;
 }
 
 // ============================================================================
@@ -1256,8 +1313,11 @@ export async function fetchCarteiraAccounts(
 
       let spendToday = baseCached?.spendToday ?? 0;
       let avgDailySpend7d = baseCached?.avgDailySpend7d ?? 0;
+      let activeDaysSpend7d = baseCached?.activeDaysSpend7d ?? 0;
+      let daysWithSpend7d = baseCached?.daysWithSpend7d ?? 0;
       let activeCampaignsCount = baseCached?.activeCampaignsCount ?? 0;
       let activeDailyBudget = baseCached?.activeDailyBudget ?? 0;
+      let campaignsLoaded = baseCached?.campaignsLoaded ?? false;
       let campaignMetaMap: Record<string, CampaignMetaInfo> = baseCached?.campaignMetaMap ?? {};
       let effectiveAccount: MetaAdAccount = baseCached?.freshAccountMeta
         ? { ...acc, ...baseCached.freshAccountMeta }
@@ -1317,7 +1377,7 @@ export async function fetchCarteiraAccounts(
               ) - 1
             : -1;
 
-          // (C) Campanhas ativas/pausadas (exclui histórico DELETED/ARCHIVED para payload 80% menor e resposta muito mais rápida)
+          // (C) Campanhas ativas/pausadas com adsets (inclui daily_budget para ABO + CBO e otimização)
           const campaignsPromiseIdx = !baseCached
             ? promises.push(
                 metaGetWithRetry(`${GRAPH_API_BASE}/${actId}/campaigns`, {
@@ -1331,7 +1391,7 @@ export async function fetchCarteiraAccounts(
                     'CAMPAIGN_PAUSED'
                   ]),
                   fields:
-                    'id,status,effective_status,objective,daily_budget,adsets.limit(5){optimization_goal,destination_type}',
+                    'id,status,effective_status,objective,daily_budget,adsets.limit(10){effective_status,daily_budget,optimization_goal,destination_type}',
                   limit: 120
                 }).catch(() =>
                   metaGetWithRetry(`${GRAPH_API_BASE}/${actId}/campaigns`, {
@@ -1343,8 +1403,7 @@ export async function fetchCarteiraAccounts(
               ) - 1
             : -1;
 
-          // (D) Metadados atualizados da conta (status, disable_reason, funding_source_details{id,display_string,type}, spend_cap, amount_spent, business)
-          // Sempre busca quando !baseCached (leve sem coupons e em cache por 5 min) para garantir detecção real de cartão vs pré-pago e saldo vivo!
+          // (D) Metadados atualizados da conta (status, timezone, funding_source, funding_source_details, spend_cap, amount_spent, balance, business)
           const needsFreshMeta = !baseCached;
 
           const freshMetaPromiseIdx = needsFreshMeta
@@ -1352,16 +1411,16 @@ export async function fetchCarteiraAccounts(
                 metaGetWithRetry(`${GRAPH_API_BASE}/${actId}`, {
                   access_token: token,
                   fields:
-                    'account_status,disable_reason,balance,amount_spent,spend_cap,is_prepay_account,funding_source_details{id,display_string,type},business{id,name}'
+                    'account_status,disable_reason,currency,timezone_name,balance,amount_spent,spend_cap,is_prepay_account,funding_source,funding_source_details{id,display_string,type},business{id,name}'
                 }).catch(() =>
                   metaGetWithRetry(`${GRAPH_API_BASE}/${actId}`, {
                     access_token: token,
                     fields:
-                      'account_status,balance,amount_spent,spend_cap,is_prepay_account,funding_source_details{id,display_string,type}'
+                      'account_status,currency,timezone_name,balance,amount_spent,spend_cap,is_prepay_account,funding_source,funding_source_details{id,display_string,type}'
                   }).catch(() =>
                     metaGetWithRetry(`${GRAPH_API_BASE}/${actId}`, {
                       access_token: token,
-                      fields: 'account_status,balance,amount_spent,spend_cap,is_prepay_account'
+                      fields: 'account_status,timezone_name,balance,amount_spent,spend_cap,is_prepay_account'
                     }).catch(() => null)
                   )
                 )
@@ -1407,33 +1466,85 @@ export async function fetchCarteiraAccounts(
             }
           }
 
-          // Processa (B) Baseline diário (Hoje + Média 7d) e (C) Campanhas (Ativas + Metadados de Otimização) e (D) Fresh Meta
+          // Processa (D) Fresh Meta primeiro para usar timezone real da conta no cálculo de Hoje/7d
           if (!baseCached) {
             let freshMetaPatch: Partial<MetaAdAccount> | undefined;
+
+            if (freshMetaPromiseIdx >= 0) {
+              const resD = settled[freshMetaPromiseIdx];
+              if (resD.status === 'fulfilled' && resD.value) {
+                const rawMeta = resD.value;
+                const payment = detectPaymentMethod(rawMeta);
+                freshMetaPatch = {
+                  account_status: rawMeta.account_status ?? acc.account_status,
+                  disable_reason:
+                    typeof rawMeta.disable_reason === 'number'
+                      ? rawMeta.disable_reason
+                      : acc.disable_reason,
+                  currency: rawMeta.currency || acc.currency || 'BRL',
+                  timezone_name: rawMeta.timezone_name || acc.timezone_name || 'America/Sao_Paulo',
+                  balance:
+                    rawMeta.balance !== undefined
+                      ? parseFloat(rawMeta.balance) / 100
+                      : acc.balance,
+                  amount_spent:
+                    rawMeta.amount_spent !== undefined
+                      ? parseFloat(rawMeta.amount_spent) / 100
+                      : acc.amount_spent,
+                  spend_cap:
+                    rawMeta.spend_cap !== undefined
+                      ? parseFloat(rawMeta.spend_cap) / 100
+                      : acc.spend_cap,
+                  is_prepay_account: payment.is_prepay_account,
+                  is_hybrid_payment: payment.is_hybrid_payment,
+                  funding_source: rawMeta.funding_source || acc.funding_source,
+                  funding_source_details: rawMeta.funding_source_details || acc.funding_source_details,
+                  detected_payment_method: payment.detected_payment_method,
+                  payment_label: payment.payment_label,
+                  meta_available_balance: payment.meta_available_balance,
+                  business_id: rawMeta.business?.id || acc.business_id,
+                  business_name: rawMeta.business?.name || acc.business_name
+                };
+                effectiveAccount = { ...acc, ...freshMetaPatch };
+              }
+            }
+
+            const effectiveTodayStr = getDateInAccountTimezone(
+              new Date(),
+              effectiveAccount.timezone_name || accountTz
+            ).dateStr;
 
             if (baselineDailyPromiseIdx >= 0) {
               const resB = settled[baselineDailyPromiseIdx];
               if (resB.status === 'fulfilled') {
                 const dailyRows: any[] = Array.isArray(resB.value?.data) ? resB.value.data : [];
                 let sumPast7Days = 0;
+                let pastDaysWithSpend = 0;
                 let foundToday = 0;
 
                 for (const row of dailyRows) {
                   const rowSpend = parseFloat(row.spend || '0') || 0;
-                  if (row.date_start === todayStr) {
+                  if (row.date_start === effectiveTodayStr || row.date_start === todayStr) {
                     foundToday += rowSpend;
                   } else {
                     sumPast7Days += rowSpend;
+                    if (rowSpend > 0) pastDaysWithSpend++;
                   }
                 }
 
                 spendToday = parseFloat(foundToday.toFixed(2));
+                daysWithSpend7d = pastDaysWithSpend;
                 if (sumPast7Days > 0) {
                   avgDailySpend7d = parseFloat((sumPast7Days / 7).toFixed(2));
+                  activeDaysSpend7d = parseFloat(
+                    (sumPast7Days / Math.max(1, pastDaysWithSpend)).toFixed(2)
+                  );
                 } else if (spendToday > 0) {
                   avgDailySpend7d = spendToday;
+                  activeDaysSpend7d = spendToday;
                 } else {
                   avgDailySpend7d = 0;
+                  activeDaysSpend7d = 0;
                 }
               } else if (isPeriodTodayOnly) {
                 spendToday = spend;
@@ -1446,8 +1557,9 @@ export async function fetchCarteiraAccounts(
 
             if (campaignsPromiseIdx >= 0) {
               const resC = settled[campaignsPromiseIdx];
-              if (resC.status === 'fulfilled') {
-                const campList: any[] = Array.isArray(resC.value?.data) ? resC.value.data : [];
+              if (resC.status === 'fulfilled' && Array.isArray(resC.value?.data)) {
+                campaignsLoaded = true;
+                const campList: any[] = resC.value.data;
                 let activeCount = 0;
                 let activeCents = 0;
                 const nextMetaMap: Record<string, CampaignMetaInfo> = {};
@@ -1456,14 +1568,23 @@ export async function fetchCarteiraAccounts(
                   const isActive =
                     c.effective_status === 'ACTIVE' ||
                     (!c.effective_status && c.status === 'ACTIVE');
+                  const adsetRows: any[] = Array.isArray(c.adsets?.data) ? c.adsets.data : [];
+
                   if (isActive) {
                     activeCount++;
-                    if (c.daily_budget) {
-                      activeCents += parseInt(c.daily_budget, 10) || 0;
+                    const campBudget = c.daily_budget ? parseInt(c.daily_budget, 10) || 0 : 0;
+                    if (campBudget > 0) {
+                      activeCents += campBudget;
+                    } else {
+                      // Campanhas ABO: soma daily_budget dos conjuntos ativos
+                      adsetRows.forEach((as: any) => {
+                        if (as?.effective_status === 'ACTIVE' && as?.daily_budget) {
+                          activeCents += parseInt(as.daily_budget, 10) || 0;
+                        }
+                      });
                     }
                   }
 
-                  const adsetRows: any[] = Array.isArray(c.adsets?.data) ? c.adsets.data : [];
                   const optimizationGoals = Array.from(
                     new Set(
                       adsetRows
@@ -1494,46 +1615,14 @@ export async function fetchCarteiraAccounts(
               }
             }
 
-            if (freshMetaPromiseIdx >= 0) {
-              const resD = settled[freshMetaPromiseIdx];
-              if (resD.status === 'fulfilled' && resD.value) {
-                const rawMeta = resD.value;
-                const payment = detectPaymentMethod(rawMeta);
-                freshMetaPatch = {
-                  account_status: rawMeta.account_status ?? acc.account_status,
-                  disable_reason:
-                    typeof rawMeta.disable_reason === 'number'
-                      ? rawMeta.disable_reason
-                      : acc.disable_reason,
-                  balance:
-                    rawMeta.balance !== undefined
-                      ? parseFloat(rawMeta.balance) / 100
-                      : acc.balance,
-                  amount_spent:
-                    rawMeta.amount_spent !== undefined
-                      ? parseFloat(rawMeta.amount_spent) / 100
-                      : acc.amount_spent,
-                  spend_cap:
-                    rawMeta.spend_cap !== undefined
-                      ? parseFloat(rawMeta.spend_cap) / 100
-                      : acc.spend_cap,
-                  is_prepay_account: payment.is_prepay_account,
-                  funding_source_details: rawMeta.funding_source_details || acc.funding_source_details,
-                  detected_payment_method: payment.detected_payment_method,
-                  payment_label: payment.payment_label,
-                  meta_available_balance: payment.meta_available_balance,
-                  business_id: rawMeta.business?.id || acc.business_id,
-                  business_name: rawMeta.business?.name || acc.business_name
-                };
-                effectiveAccount = { ...acc, ...freshMetaPatch };
-              }
-            }
-
             baselineCache.set(baselineCacheKey, {
               spendToday,
               avgDailySpend7d,
+              activeDaysSpend7d,
+              daysWithSpend7d,
               activeCampaignsCount,
               activeDailyBudget,
+              campaignsLoaded,
               campaignMetaMap,
               freshAccountMeta: freshMetaPatch,
               fetchedAt: now
@@ -1550,21 +1639,28 @@ export async function fetchCarteiraAccounts(
       const consolidated = computeCampaignLevelAggregation(campaignRows, campaignMetaMap);
       spend = consolidated.totalSpend;
 
-      // 4. Resolução de Forma de Pagamento (Override do Cliente > Detecção Automática Meta > Financeiro)
-      const finAcc = financeiroAccounts.find(f => isMatchingAccount(f, effectiveAccount));
+      // 4. Resolução de Forma de Pagamento (Override do Cliente > Detecção Automática Meta > Fallback exato por ID)
+      // Vincula finAcc somente por ID exato (elimina colisões por palavras de 4 letras)
+      const finAcc = financeiroAccounts.find(f => {
+        const fId = normalizeAccountId(f.id);
+        const fMetaId = f.metaAccountId ? normalizeAccountId(f.metaAccountId) : '';
+        return (fId && fId === normId) || (fMetaId && fMetaId === normId);
+      });
       const paymentMode = clientCfg?.payment_mode || 'auto';
 
       let isPrepay: boolean;
+      let isHybridPayment = false;
       if (paymentMode === 'prepay') {
         isPrepay = true;
       } else if (paymentMode === 'postpay') {
         isPrepay = false;
       } else if (effectiveAccount.detected_payment_method === 'PREPAY') {
         isPrepay = true;
+        isHybridPayment = Boolean(effectiveAccount.is_hybrid_payment);
       } else if (effectiveAccount.detected_payment_method === 'POSTPAY') {
         isPrepay = false;
       } else {
-        isPrepay = isAccountMarkedPrepay(effectiveAccount, financeiroAccounts);
+        isPrepay = Boolean(effectiveAccount.is_prepay_account);
       }
 
       let paymentLabel = effectiveAccount.payment_label;
@@ -1576,12 +1672,11 @@ export async function fetchCarteiraAccounts(
         paymentLabel = isPrepay ? 'Pré-pago (PIX / Boleto)' : 'Pós-pago (Cartão)';
       }
 
-      // 5. Cálculo de Saldo Restante e Dias Restantes (Contas Pré-pagas)
+      // 5. Cálculo de Saldo Restante (Bruto vs Líquido sem 12,15% de imposto), Limite de Gastos (spend_cap) e Dias Restantes
       let balance = 0;
+      let netAvailableBalance: number | null = null;
+      let postpayUnpaidBalance: number | null = null;
       let balanceSource: 'meta_display' | 'meta_spend_cap' | 'financeiro' | 'unavailable' = 'unavailable';
-      let totalAbastecidoBruto = 0;
-      let totalAbastecidoLiquido = 0;
-      let impostoAbastecido = 0;
 
       const numericSpendCap =
         typeof effectiveAccount.spend_cap === 'number'
@@ -1591,104 +1686,81 @@ export async function fetchCarteiraAccounts(
         typeof effectiveAccount.amount_spent === 'number'
           ? effectiveAccount.amount_spent
           : parseFloat((effectiveAccount.amount_spent as string) || '0') || 0;
-
-      if (finAcc && isPrepay) {
-        const taxaDecimal =
-          finAcc.aplicarImposto !== false
-            ? (finAcc.aliquotaImpostoPercentual ?? DEFAULT_META_TAX_PERCENT) / 100
-            : 0;
-
-        for (const r of finAcc.recargas) {
-          if (r.status === 'Pago') {
-            totalAbastecidoBruto += r.valor;
-            const rTax =
-              r.impostoValor !== undefined
-                ? r.impostoValor
-                : parseFloat((r.valor * taxaDecimal).toFixed(2));
-            const rNet =
-              r.valorLiquido !== undefined
-                ? r.valorLiquido
-                : parseFloat((r.valor * (1 - taxaDecimal)).toFixed(2));
-            impostoAbastecido += rTax;
-            totalAbastecidoLiquido += rNet;
-          }
-        }
-      }
+      const spendCapRemaining =
+        numericSpendCap > 0
+          ? Math.max(0, parseFloat((numericSpendCap - numericAmountSpent).toFixed(2)))
+          : null;
 
       if (isPrepay) {
-        // Prioridade 1: Saldo disponível real informado pela própria Meta em funding_source_details.display_string
+        // Prioridade 1: Saldo disponível real informado pela Meta em funding_source_details.display_string (valor BRUTO)
+        // + Saldo LÍQUIDO exato para anúncios via (spend_cap - amount_spent) ou desconto padrão de 12,15% de imposto BR
         if (
           effectiveAccount.meta_available_balance !== null &&
           effectiveAccount.meta_available_balance !== undefined
         ) {
           balance = effectiveAccount.meta_available_balance;
           balanceSource = 'meta_display';
-          if (finAcc && finAcc.saldoAtualEmConta !== balance) {
-            finAcc.saldoAtualEmConta = balance;
-            hasFinanceiroUpdates = true;
-          }
+          netAvailableBalance =
+            spendCapRemaining !== null
+              ? Math.min(spendCapRemaining, balance)
+              : parseFloat((balance * (1 - DEFAULT_META_TAX_PERCENT / 100)).toFixed(2));
         }
         // Prioridade 2: Saldo líquido restante direto da Meta (spend_cap - amount_spent) — funciona mesmo quando a BM oculta funding_source_details!
-        else if (numericSpendCap > 0) {
-          balance = Math.max(0, parseFloat((numericSpendCap - numericAmountSpent).toFixed(2)));
+        else if (spendCapRemaining !== null) {
+          balance = spendCapRemaining;
+          netAvailableBalance = spendCapRemaining;
           balanceSource = 'meta_spend_cap';
-          if (finAcc && finAcc.saldoAtualEmConta !== balance) {
-            finAcc.saldoAtualEmConta = balance;
-            hasFinanceiroUpdates = true;
-          }
         }
-        // Prioridade 3: Recargas líquidas no módulo Financeiro menos gasto mensal (quando período for mensal)
-        else if (finAcc && totalAbastecidoLiquido > 0 && isMonthlyLikeRange(dateRange)) {
-          balance = Math.max(0, parseFloat((totalAbastecidoLiquido - spend).toFixed(2)));
-          balanceSource = 'financeiro';
-          if (finAcc.saldoAtualEmConta !== balance) {
-            finAcc.saldoAtualEmConta = balance;
-            hasFinanceiroUpdates = true;
-          }
-        }
-        // Prioridade 4: Último saldo conhecido no Financeiro (evita distorção ao filtrar por "Hoje")
-        else if (finAcc && finAcc.saldoAtualEmConta >= 0 && (totalAbastecidoLiquido > 0 || finAcc.saldoAtualEmConta > 0)) {
-          balance = finAcc.saldoAtualEmConta;
-          balanceSource = 'financeiro';
-        }
-        // Prioridade 5: Meta não retornou funding_source_details nem spend_cap (NÃO usar balance_cents pois balance_cents é valor devido, não saldo pré-pago!)
+        // Prioridade 3: Meta não liberou funding_source_details nem spend_cap (NUNCA usar balance_cents nem saldo legado hardcoded!)
         else {
           balance = 0;
+          netAvailableBalance = null;
           balanceSource = 'unavailable';
+        }
+
+        if (finAcc && balanceSource !== 'unavailable' && finAcc.saldoAtualEmConta !== balance) {
+          finAcc.saldoAtualEmConta = balance;
+          hasFinanceiroUpdates = true;
         }
       } else {
         const rawBal =
           typeof effectiveAccount.balance === 'number'
             ? effectiveAccount.balance
             : parseFloat((effectiveAccount.balance as string) || '0');
-        balance = !isNaN(rawBal) ? rawBal : 0;
+        postpayUnpaidBalance = !isNaN(rawBal) && rawBal >= 0 ? parseFloat(rawBal.toFixed(2)) : 0;
+        balance = postpayUnpaidBalance;
         balanceSource = 'meta_display';
       }
 
-      // Ritmo diário efetivo: prioriza gasto médio diário real dos últimos 7 dias!
+      // Ritmo diário efetivo (líquido):
+      // Se a conta rodou 5-7 dias na última semana, usa a média de 7d; se rodou 1-4 dias (ex: recém-recarregada), usa média dos dias ativos!
+      const recentDailyRunRate =
+        daysWithSpend7d >= 1 && daysWithSpend7d <= 4 && activeDaysSpend7d > 0
+          ? activeDaysSpend7d
+          : avgDailySpend7d;
+
       const effectiveBurnRate =
-        avgDailySpend7d > 0
-          ? avgDailySpend7d
+        recentDailyRunRate > 0
+          ? recentDailyRunRate
           : activeDailyBudget > 0
           ? activeDailyBudget
-          : finAcc?.gastoMedioDiario && finAcc.gastoMedioDiario > 0
-          ? finAcc.gastoMedioDiario
           : spendToday > 0
           ? spendToday
           : 0;
 
-      // Atualiza gasto médio diário no Financeiro se detectamos ritmo real 7d
       if (finAcc && avgDailySpend7d > 0 && Math.abs(finAcc.gastoMedioDiario - avgDailySpend7d) >= 1) {
         finAcc.gastoMedioDiario = avgDailySpend7d;
         hasFinanceiroUpdates = true;
       }
 
+      // Dias restantes calculados sempre sobre o SALDO LÍQUIDO (mesma base sem imposto do gasto diário da Meta!)
       let remainingDays: number | null = null;
       if (isPrepay && balanceSource !== 'unavailable') {
-        if (balance <= 0) {
+        const usableBalance = netAvailableBalance ?? balance;
+        if (usableBalance <= 0) {
           remainingDays = 0;
         } else if (effectiveBurnRate > 0) {
-          remainingDays = parseFloat((balance / effectiveBurnRate).toFixed(1));
+          remainingDays = parseFloat((usableBalance / effectiveBurnRate).toFixed(1));
         } else {
           remainingDays = 99; // Saldo positivo sem ritmo de gasto ativo
         }
@@ -1699,7 +1771,7 @@ export async function fetchCarteiraAccounts(
       const customMetaCps = clientCfg?.meta_cps ?? null;
       const metaCps = customMetaCps ?? DEFAULT_META_CPS;
       const alertDaysThreshold =
-        clientCfg?.alert_days_threshold ?? finAcc?.diasAlertaLimite ?? DEFAULT_ALERT_DAYS_THRESHOLD;
+        clientCfg?.alert_days_threshold ?? DEFAULT_ALERT_DAYS_THRESHOLD;
 
       let statusMetaPercent: number | null = null;
       let excessoPago: number | null = null;
@@ -1720,13 +1792,20 @@ export async function fetchCarteiraAccounts(
         account_status: effectiveAccount.account_status ?? 1,
         disable_reason: effectiveAccount.disable_reason,
         is_prepay_account: isPrepay,
+        is_hybrid_payment: isHybridPayment,
         balance,
+        net_available_balance: netAvailableBalance,
+        meta_available_balance: effectiveAccount.meta_available_balance,
+        spend_cap: numericSpendCap,
+        spend_cap_remaining: spendCapRemaining,
+        effective_burn_rate: effectiveBurnRate,
         balance_source: balanceSource,
         remaining_days: remainingDays,
         alert_days_threshold: alertDaysThreshold,
         spend_today: spendToday,
         avg_daily_spend_7d: avgDailySpend7d,
         active_campaigns_count: activeCampaignsCount,
+        campaigns_loaded: campaignsLoaded,
         cpl: consolidated.cpl,
         meta_cpl: metaCpl,
         status_meta_percent: statusMetaPercent,
@@ -1750,26 +1829,25 @@ export async function fetchCarteiraAccounts(
         account_status: effectiveAccount.account_status ?? 1,
         disable_reason: effectiveAccount.disable_reason,
         currency: effectiveAccount.currency || 'BRL',
-        timezone_name: accountTz,
+        timezone_name: effectiveAccount.timezone_name || accountTz,
         business_id: clientCfg?.bm_id || effectiveAccount.business_id,
         business_name: clientCfg?.bm_name || effectiveAccount.business_name,
         manager_name: clientCfg?.manager_name ?? null,
         is_prepay_account: isPrepay,
+        is_hybrid_payment: isHybridPayment,
+        funding_source: effectiveAccount.funding_source,
         funding_source_details: effectiveAccount.funding_source_details,
         detected_payment_method: effectiveAccount.detected_payment_method,
         payment_mode: paymentMode,
         payment_label: paymentLabel,
         meta_available_balance: effectiveAccount.meta_available_balance,
+        net_available_balance: netAvailableBalance,
+        spend_cap_remaining: spendCapRemaining,
+        postpay_unpaid_balance: postpayUnpaidBalance,
         balance_source: balanceSource,
         balance,
-        amount_spent:
-          typeof effectiveAccount.amount_spent === 'number'
-            ? effectiveAccount.amount_spent
-            : parseFloat((effectiveAccount.amount_spent as string) || '0'),
-        spend_cap:
-          typeof effectiveAccount.spend_cap === 'number'
-            ? effectiveAccount.spend_cap
-            : parseFloat((effectiveAccount.spend_cap as string) || '0'),
+        amount_spent: numericAmountSpent,
+        spend_cap: numericSpendCap,
         daily_budget: effectiveBurnRate,
         spend,
         conversion_spend: consolidated.conversionSpend,
@@ -1794,9 +1872,6 @@ export async function fetchCarteiraAccounts(
         alert_days_threshold: alertDaysThreshold,
         status_meta_percent: statusMetaPercent,
         excesso_pago: excessoPago,
-        total_abastecido_liquido: totalAbastecidoLiquido > 0 ? totalAbastecidoLiquido : undefined,
-        total_abastecido_bruto: totalAbastecidoBruto > 0 ? totalAbastecidoBruto : undefined,
-        imposto_abastecido: impostoAbastecido > 0 ? impostoAbastecido : undefined,
         claude_project_url: clientCfg?.claude_project_url ?? null,
         health_level: health.health_level,
         health_score: health.health_score,
