@@ -1,0 +1,42 @@
+name: Vistoria Diária Sem Venda — Goals → DashTF (00:01 e 12:59)
+
+on:
+  schedule:
+    # 00:01 BRT (America/Sao_Paulo = UTC-3) -> 03:01 UTC todos os dias
+    - cron: '1 3 * * *'
+    # 12:59 BRT (America/Sao_Paulo = UTC-3) -> 15:59 UTC todos os dias
+    - cron: '59 15 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: goals-sales-audit-dashtf
+  cancel-in-progress: false
+
+jobs:
+  audit-sales:
+    name: Vistoriar Consultas e Sem Venda no Goals
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Instalar Playwright + Chromium
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+
+      - name: Executar Vistoria de Consultas/Vendas no Goals
+        env:
+          GOALS_URL: https://goals.dottech.ai
+          GOALS_EMAIL: ${{ secrets.GOALS_EMAIL }}
+          GOALS_PASSWORD: ${{ secrets.GOALS_PASSWORD }}
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+        run: node scripts/cloud-goals-sales-sync.mjs

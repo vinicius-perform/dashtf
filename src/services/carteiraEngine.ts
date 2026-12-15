@@ -44,7 +44,7 @@ const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutos de TTL (botão Atualizar limp
 const SPEND_CACHE_KEY = 'dashtf_carteira_spend_cache';
 const PERIOD_SESSION_KEY = 'dashtf_carteira_period_cache_v7';
 const BASELINE_SESSION_KEY = 'dashtf_carteira_baseline_cache_v6';
-const SNAPSHOT_SESSION_PREFIX = 'dashtf_ct_snapshot_v4_';
+const SNAPSHOT_SESSION_PREFIX = 'dashtf_ct_snapshot_v5_';
 
 export interface FetchCarteiraOptions {
   forceRefresh?: boolean;
@@ -1873,6 +1873,10 @@ export async function fetchCarteiraAccounts(
         status_meta_percent: statusMetaPercent,
         excesso_pago: excessoPago,
         claude_project_url: clientCfg?.claude_project_url ?? null,
+        last_sale_date: clientCfg?.last_sale_date ?? null,
+        days_without_sale: clientCfg?.days_without_sale ?? null,
+        monthly_consultas: clientCfg?.monthly_consultas ?? null,
+        sales_synced_at: clientCfg?.sales_synced_at ?? null,
         health_level: health.health_level,
         health_score: health.health_score,
         health_reasons: health.health_reasons,

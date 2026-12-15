@@ -40,6 +40,10 @@ export interface ClientHealthConfig {
   meta_cps: number | null;
   alert_days_threshold: number;
   claude_project_url: string | null;
+  last_sale_date?: string | null; // YYYY-MM-DD da última consulta/venda no Goals
+  days_without_sale?: number | null; // Dias completos sem venda (null = projeto só tráfego / não monitorado no Goals)
+  monthly_consultas?: number | null; // Total de consultas vendidas no mês atual no Goals
+  sales_synced_at?: string | null; // Última vistoria de vendas (00:01 / 12:59)
   updated_at?: string;
 }
 
@@ -153,6 +157,10 @@ export interface MetaAccountCarteiraItem {
   total_abastecido_bruto?: number; // Total abastecido bruto pago
   imposto_abastecido?: number; // Total de imposto retido nas recargas pagas
   claude_project_url?: string | null; // Atalho 1-clique para o Projeto/Chat no Claude
+  last_sale_date?: string | null; // YYYY-MM-DD da última consulta/venda no Goals
+  days_without_sale?: number | null; // Dias sem venda (null = projeto sem comercial no Goals)
+  monthly_consultas?: number | null; // Consultas no mês atual no Goals
+  sales_synced_at?: string | null; // Timestamp da última vistoria de vendas no Goals
   health_level?: HealthLevel;
   health_score?: number;
   health_reasons?: HealthAlertReason[];

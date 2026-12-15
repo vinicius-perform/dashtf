@@ -212,6 +212,10 @@ CREATE TABLE IF NOT EXISTS account_settings (
     meta_cps NUMERIC(10, 2),
     alert_days_threshold NUMERIC(4, 1) DEFAULT 3,
     claude_project_url TEXT,
+    last_sale_date DATE,
+    days_without_sale INTEGER,
+    monthly_consultas INTEGER,
+    sales_synced_at TIMESTAMP WITH TIME ZONE,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
 );
 
@@ -226,6 +230,10 @@ ALTER TABLE account_settings ADD COLUMN IF NOT EXISTS payment_mode VARCHAR(20) D
 ALTER TABLE account_settings ADD COLUMN IF NOT EXISTS meta_cps NUMERIC(10, 2);
 ALTER TABLE account_settings ADD COLUMN IF NOT EXISTS alert_days_threshold NUMERIC(4, 1) DEFAULT 3;
 ALTER TABLE account_settings ADD COLUMN IF NOT EXISTS claude_project_url TEXT;
+ALTER TABLE account_settings ADD COLUMN IF NOT EXISTS last_sale_date DATE;
+ALTER TABLE account_settings ADD COLUMN IF NOT EXISTS days_without_sale INTEGER;
+ALTER TABLE account_settings ADD COLUMN IF NOT EXISTS monthly_consultas INTEGER;
+ALTER TABLE account_settings ADD COLUMN IF NOT EXISTS sales_synced_at TIMESTAMP WITH TIME ZONE;
 
 ALTER TABLE account_settings ENABLE ROW LEVEL SECURITY;
 

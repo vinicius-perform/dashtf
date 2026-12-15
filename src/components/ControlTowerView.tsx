@@ -28,7 +28,8 @@ import {
   UserPlus,
   Users,
   Wallet,
-  X
+  X,
+  XCircle
 } from 'lucide-react';
 import {
   BmConnection,
@@ -54,6 +55,7 @@ import {
   getClientConfigsCacheSync
 } from '../services/clientConfigService';
 import { formatCurrency, formatNumber } from '../utils/formatters';
+import { getDateInAccountTimezone } from '../utils/timezone';
 
 const ClientConfigModal = React.lazy(() =>
   import('./ClientConfigModal').then(m => ({ default: m.ClientConfigModal }))
@@ -80,10 +82,33 @@ type QuickFilter =
   | 'saudaveis'
   | 'cpl_high'
   | 'prepay_low'
+  | 'no_sale'
   | 'zero_today'
   | 'prepay_only';
 
-type SortOption = 'priority' | 'spend_desc' | 'remaining_asc' | 'cpl_desc' | 'name_asc';
+type NoSaleMinDays = 3 | 7 | 14;
+
+type SortOption =
+  | 'priority'
+  | 'days_no_sale_desc'
+  | 'spend_desc'
+  | 'remaining_asc'
+  | 'cpl_desc'
+  | 'name_asc';
+
+function diffCalendarDaysIso(fromIso: string, toIso: string): number {
+  const [fy, fm, fd] = fromIso.split('-').map(Number);
+  const [ty, tm, td] = toIso.split('-').map(Number);
+  if (!fy || !fm || !fd || !ty || !tm || !td) return 0;
+  return Math.round((Date.UTC(ty, tm - 1, td) - Date.UTC(fy, fm - 1, fd)) / 86400000);
+}
+
+function formatIsoDateBr(iso?: string | null): string {
+  if (!iso) return '—';
+  const [y, m, d] = iso.slice(0, 10).split('-');
+  if (!y || !m || !d) return iso;
+  return `${d}/${m}/${y}`;
+}
 
 export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
   accounts,
@@ -102,6 +127,7 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
 
   // Filtros rápidos, Gestor, BM, ordenação e busca
   const [quickFilter, setQuickFilter] = useState<QuickFilter>('all');
+  const [noSaleMinDays, setNoSaleMinDays] = useState<NoSaleMinDays>(3);
   const initialConfigsCache = useMemo(() => getClientConfigsCacheSync(), []);
   const [clientConfigsMap, setClientConfigsMap] = useState<Record<string, ClientHealthConfig>>(
     initialConfigsCache
@@ -331,6 +357,27 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
     return Boolean(item.health_reasons?.some(r => r.code === 'ZERO_SPEND_TODAY'));
   }, []);
 
+  const todayBrtStr = useMemo(
+    () => getDateInAccountTimezone(new Date(), 'America/Sao_Paulo').dateStr,
+    []
+  );
+
+  // Calcula dinamicamente dias completos sem venda (regra oficial do Goals; null = projeto só tráfego)
+  const getEffectiveDaysWithoutSale = useCallback(
+    (item: MetaAccountCarteiraItem): number | null => {
+      if (item.last_sale_date) {
+        const diff = diffCalendarDaysIso(item.last_sale_date, todayBrtStr);
+        if (diff <= 0) return 0;
+        return Math.max(0, diff - 1);
+      }
+      if (typeof item.days_without_sale === 'number' && item.days_without_sale >= 0) {
+        return item.days_without_sale;
+      }
+      return null;
+    },
+    [todayBrtStr]
+  );
+
   const isCplHigh = useCallback((item: MetaAccountCarteiraItem) => {
     return Boolean(
       item.meta_cpl !== null &&
@@ -357,10 +404,14 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
     let saudaveis = 0;
     let cplHigh = 0;
     let prepayLow = 0;
+    let noSale = 0;
+    let noSale7Plus = 0;
+    let noSale14Plus = 0;
     let zeroToday = 0;
     let prepayOnly = 0;
     let totalSpend = 0;
     let totalSpendToday = 0;
+    let latestSalesSyncedAt: string | null = null;
 
     items.forEach(item => {
       totalSpend += item.spend || 0;
@@ -374,6 +425,16 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
       if (item.is_prepay_account) prepayOnly++;
       if (isPrepayLow(item)) prepayLow++;
       if (isZeroSpendToday(item)) zeroToday++;
+
+      const daysNoSale = getEffectiveDaysWithoutSale(item);
+      if (daysNoSale !== null) {
+        if (daysNoSale >= 3) noSale++;
+        if (daysNoSale >= 7) noSale7Plus++;
+        if (daysNoSale >= 14) noSale14Plus++;
+      }
+      if (item.sales_synced_at && (!latestSalesSyncedAt || item.sales_synced_at > latestSalesSyncedAt)) {
+        latestSalesSyncedAt = item.sales_synced_at;
+      }
     });
 
     return {
@@ -383,12 +444,16 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
       saudaveis,
       cplHigh,
       prepayLow,
+      noSale,
+      noSale7Plus,
+      noSale14Plus,
       zeroToday,
       prepayOnly,
       totalSpend,
-      totalSpendToday
+      totalSpendToday,
+      latestSalesSyncedAt
     };
-  }, [items, isCplHigh, isPrepayLow, isZeroSpendToday]);
+  }, [items, isCplHigh, isPrepayLow, isZeroSpendToday, getEffectiveDaysWithoutSale]);
 
   const filteredItems = useMemo(() => {
     return items.filter(item => {
@@ -397,6 +462,10 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
       if (quickFilter === 'saudaveis' && item.health_level !== 'SAUDAVEL') return false;
       if (quickFilter === 'cpl_high' && !isCplHigh(item)) return false;
       if (quickFilter === 'prepay_low' && !isPrepayLow(item)) return false;
+      if (quickFilter === 'no_sale') {
+        const daysNoSale = getEffectiveDaysWithoutSale(item);
+        if (daysNoSale === null || daysNoSale < noSaleMinDays) return false;
+      }
       if (quickFilter === 'zero_today' && !isZeroSpendToday(item)) return false;
       if (quickFilter === 'prepay_only' && !item.is_prepay_account) return false;
 
@@ -416,13 +485,29 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
 
       return true;
     });
-  }, [items, quickFilter, selectedBm, deferredSearchTerm, isCplHigh, isPrepayLow, isZeroSpendToday]);
+  }, [
+    items,
+    quickFilter,
+    noSaleMinDays,
+    selectedBm,
+    deferredSearchTerm,
+    isCplHigh,
+    isPrepayLow,
+    isZeroSpendToday,
+    getEffectiveDaysWithoutSale
+  ]);
 
   const sortedItems = useMemo(() => {
     if (sortBy === 'priority') return sortByHealthPriority(filteredItems);
 
     return [...filteredItems].sort((a, b) => {
       switch (sortBy) {
+        case 'days_no_sale_desc': {
+          const dA = getEffectiveDaysWithoutSale(a) ?? -1;
+          const dB = getEffectiveDaysWithoutSale(b) ?? -1;
+          if (dB !== dA) return dB - dA;
+          return a.name.localeCompare(b.name);
+        }
         case 'spend_desc':
           return b.spend - a.spend;
         case 'remaining_asc': {
@@ -438,7 +523,7 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
           return 0;
       }
     });
-  }, [filteredItems, sortBy]);
+  }, [filteredItems, sortBy, getEffectiveDaysWithoutSale]);
 
   const handleConfigSaved = useCallback((updatedCfg: ClientHealthConfig) => {
     setClientConfigsMap(prev => ({
@@ -589,13 +674,27 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
   };
 
   const toggleQuickFilter = (target: QuickFilter) => {
-    setQuickFilter(prev => (prev === target ? 'all' : target));
+    setQuickFilter(prev => {
+      const next = prev === target ? 'all' : target;
+      if (next === 'no_sale') setNoSaleMinDays(3);
+      return next;
+    });
+  };
+
+  const handleSelectNoSaleDays = (days: NoSaleMinDays) => {
+    if (quickFilter === 'no_sale' && noSaleMinDays === days) {
+      setNoSaleMinDays(3);
+      if (days === 3) setQuickFilter('all');
+      return;
+    }
+    setQuickFilter('no_sale');
+    setNoSaleMinDays(days);
   };
 
   return (
     <div className="p-5 sm:p-6 space-y-5 max-w-[1640px] mx-auto bg-white">
-      {/* 1. FAIXA SUPERIOR DE SAÚDE (5 MINI-CARDS CLICÁVEIS) */}
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+      {/* 1. FAIXA SUPERIOR DE SAÚDE (6 MINI-CARDS CLICÁVEIS) */}
+      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
         {/* Críticos */}
         <button
           type="button"
@@ -700,11 +799,51 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
           </div>
         </button>
 
+        {/* Sem venda (vistoria Goals 00:01 e 12:59) */}
+        <button
+          type="button"
+          onClick={() => toggleQuickFilter('no_sale')}
+          title={
+            stats.latestSalesSyncedAt
+              ? `Vistoria automática de consultas no Goals (00:01 e 12:59) • Última atualização: ${new Date(
+                  stats.latestSalesSyncedAt
+                ).toLocaleString('pt-BR')}`
+              : 'Vistoria automática de consultas no Goals (diário às 00:01 e 12:59)'
+          }
+          className={`text-left p-4 rounded-2xl border transition-all cursor-pointer ${
+            quickFilter === 'no_sale'
+              ? 'bg-orange-50 border-orange-500 ring-2 ring-orange-100 shadow-sm'
+              : stats.noSale > 0
+              ? 'bg-orange-50/50 border-orange-200 hover:border-orange-300 shadow-sm'
+              : 'bg-white border-zinc-200 hover:border-zinc-300 shadow-sm'
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-orange-700">
+              Sem venda
+            </span>
+            <XCircle className={`w-4 h-4 ${stats.noSale > 0 ? 'text-orange-600' : 'text-zinc-300'}`} />
+          </div>
+          <div className="mt-1.5 flex items-baseline gap-2">
+            <span className={`text-2xl font-black ${stats.noSale > 0 ? 'text-orange-700' : 'text-zinc-900'}`}>
+              {stats.noSale}
+            </span>
+            <span className="text-[11px] text-zinc-600 truncate">operações sem venda</span>
+          </div>
+          <div className="mt-0.5 text-[10px] font-medium text-zinc-500 truncate">
+            {stats.noSale7Plus > 0
+              ? `${stats.noSale7Plus} há mais de 7 dias`
+              : stats.latestSalesSyncedAt
+              ? 'Nenhuma há +7 dias'
+              : 'Vistoria 00:01 e 12:59'}
+          </div>
+        </button>
+
         {/* Investimento total no período + Saudáveis */}
         <button
           type="button"
           onClick={() => setQuickFilter('all')}
-          className="col-span-2 lg:col-span-1 text-left p-4 rounded-2xl border bg-white border-zinc-200 hover:border-zinc-300 shadow-sm transition-all cursor-pointer"
+          className="col-span-2 md:col-span-1 text-left p-4 rounded-2xl border bg-white border-zinc-200 hover:border-zinc-300 shadow-sm transition-all cursor-pointer"
         >
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-500">
@@ -798,60 +937,122 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
           </div>
         )}
 
-        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-          {/* Chips de Filtro Rápido */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(
-              [
-                { id: 'all', label: 'Todos', count: stats.total },
-                { id: 'criticos', label: 'Críticos', count: stats.criticos, tone: 'red' },
-                { id: 'atencao', label: 'Atenção', count: stats.atencao, tone: 'amber' },
-                { id: 'saudaveis', label: 'Saudáveis', count: stats.saudaveis, tone: 'emerald' },
-                { id: 'cpl_high', label: 'CPL alto', count: stats.cplHigh, tone: 'amber' },
-                { id: 'prepay_low', label: 'Pré-pago baixo', count: stats.prepayLow, tone: 'orange' },
-                { id: 'zero_today', label: 'Sem entrega hoje', count: stats.zeroToday, tone: 'rose' },
-                { id: 'prepay_only', label: 'Pré-pagas', count: stats.prepayOnly }
-              ] as Array<{ id: QuickFilter; label: string; count: number; tone?: string }>
-            ).map(chip => {
-              const isActive = quickFilter === chip.id;
-              return (
-                <button
-                  key={chip.id}
-                  type="button"
-                  onClick={() => setQuickFilter(chip.id)}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-                    isActive
-                      ? 'bg-zinc-900 text-white font-bold shadow-sm'
-                      : 'bg-white border border-zinc-200 text-zinc-700 hover:text-zinc-950 hover:border-zinc-300'
-                  }`}
-                >
-                  <span>{chip.label}</span>
-                  <span
-                    className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${
-                      isActive
-                        ? 'bg-white/20 text-brand-neon'
-                        : chip.count > 0 && chip.tone === 'red'
-                        ? 'bg-red-100 text-red-700'
-                        : chip.count > 0 && chip.tone === 'amber'
-                        ? 'bg-amber-100 text-amber-800'
-                        : chip.count > 0 && chip.tone === 'orange'
-                        ? 'bg-orange-100 text-orange-700'
-                        : chip.count > 0 && chip.tone === 'rose'
-                        ? 'bg-rose-100 text-rose-700'
-                        : chip.count > 0 && chip.tone === 'emerald'
-                        ? 'bg-emerald-100 text-emerald-700'
-                        : 'bg-zinc-100 text-zinc-500'
+        <div className="space-y-2.5">
+          {/* Linha de Chips Rápidos + Inatividade de venda */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'all', label: 'Todos', count: stats.total },
+                  { id: 'criticos', label: 'Críticos', count: stats.criticos, tone: 'red' },
+                  { id: 'atencao', label: 'Atenção', count: stats.atencao, tone: 'amber' },
+                  { id: 'saudaveis', label: 'Saudáveis', count: stats.saudaveis, tone: 'emerald' },
+                  { id: 'cpl_high', label: 'CPL alto', count: stats.cplHigh, tone: 'amber' },
+                  { id: 'prepay_low', label: 'Pré-pago baixo', count: stats.prepayLow, tone: 'orange' },
+                  { id: 'no_sale', label: 'Sem venda', count: stats.noSale, tone: 'coral' },
+                  { id: 'zero_today', label: 'Sem entrega hoje', count: stats.zeroToday, tone: 'rose' },
+                  { id: 'prepay_only', label: 'Pré-pagas', count: stats.prepayOnly }
+                ] as Array<{ id: QuickFilter; label: string; count: number; tone?: string }>
+              ).map(chip => {
+                const isActive = quickFilter === chip.id;
+                const isNoSaleActive = chip.id === 'no_sale' && isActive;
+                return (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    onClick={() => {
+                      setQuickFilter(chip.id);
+                      if (chip.id === 'no_sale') setNoSaleMinDays(3);
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                      isNoSaleActive
+                        ? 'bg-orange-50 border border-orange-500 text-orange-800 font-bold shadow-sm'
+                        : isActive
+                        ? 'bg-zinc-900 text-white font-bold shadow-sm'
+                        : 'bg-white border border-zinc-200 text-zinc-700 hover:text-zinc-950 hover:border-zinc-300'
                     }`}
                   >
-                    {chip.count}
-                  </span>
-                </button>
-              );
-            })}
+                    <span>{chip.label}</span>
+                    <span
+                      className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${
+                        isNoSaleActive
+                          ? 'bg-orange-200/80 text-orange-900'
+                          : isActive
+                          ? 'bg-white/20 text-brand-neon'
+                          : chip.count > 0 && chip.tone === 'red'
+                          ? 'bg-red-100 text-red-700'
+                          : chip.count > 0 && chip.tone === 'amber'
+                          ? 'bg-amber-100 text-amber-800'
+                          : chip.count > 0 && chip.tone === 'orange'
+                          ? 'bg-orange-100 text-orange-700'
+                          : chip.count > 0 && chip.tone === 'coral'
+                          ? 'bg-orange-100 text-orange-700'
+                          : chip.count > 0 && chip.tone === 'rose'
+                          ? 'bg-rose-100 text-rose-700'
+                          : chip.count > 0 && chip.tone === 'emerald'
+                          ? 'bg-emerald-100 text-emerald-700'
+                          : 'bg-zinc-100 text-zinc-500'
+                      }`}
+                    >
+                      {chip.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Sub-filtros de Inatividade de venda (3+ / 7+ / 14+ dias) */}
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="text-zinc-500 font-semibold mr-0.5">Inatividade de venda:</span>
+              {(
+                [
+                  { days: 3 as NoSaleMinDays, label: '3+ dias', count: stats.noSale, tone: 'amber' },
+                  { days: 7 as NoSaleMinDays, label: '7+ dias', count: stats.noSale7Plus, tone: 'orange' },
+                  { days: 14 as NoSaleMinDays, label: '14+ dias', count: stats.noSale14Plus, tone: 'red' }
+                ]
+              ).map(opt => {
+                const isSelected = quickFilter === 'no_sale' && noSaleMinDays === opt.days;
+                return (
+                  <button
+                    key={opt.days}
+                    type="button"
+                    onClick={() => handleSelectNoSaleDays(opt.days)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold border transition-all cursor-pointer ${
+                      isSelected
+                        ? opt.tone === 'red'
+                          ? 'bg-red-600 text-white border-red-600 shadow-sm'
+                          : opt.tone === 'orange'
+                          ? 'bg-orange-600 text-white border-orange-600 shadow-sm'
+                          : 'bg-amber-500 text-white border-amber-500 shadow-sm'
+                        : opt.tone === 'red'
+                        ? 'bg-red-50/70 border-red-200 text-red-700 hover:border-red-400'
+                        : opt.tone === 'orange'
+                        ? 'bg-orange-50/70 border-orange-200 text-orange-700 hover:border-orange-400'
+                        : 'bg-amber-50/70 border-amber-200 text-amber-800 hover:border-amber-400'
+                    }`}
+                  >
+                    <span>{opt.label}</span>
+                    <span
+                      className={`px-1.5 py-0.2 rounded-full text-[10px] font-extrabold ${
+                        isSelected
+                          ? 'bg-white/25 text-white'
+                          : opt.tone === 'red'
+                          ? 'bg-red-100 text-red-700'
+                          : opt.tone === 'orange'
+                          ? 'bg-orange-100 text-orange-800'
+                          : 'bg-amber-100 text-amber-900'
+                      }`}
+                    >
+                      {opt.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
-          {/* Filtro por BM + Ordenação + Busca */}
-          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+          {/* Linha de Filtro por BM + Ordenação + Busca */}
+          <div className="flex flex-wrap sm:flex-nowrap items-center justify-end gap-2">
             {/* Filtro por BM */}
             <div className="relative shrink-0">
               <Building2 className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -878,6 +1079,7 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
                 className="bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 rounded-xl pl-8 pr-6 py-2 text-xs text-zinc-800 font-medium outline-none transition-colors cursor-pointer"
               >
                 <option value="priority">Prioridade (Crítico → Saudável)</option>
+                <option value="days_no_sale_desc">Mais dias sem venda</option>
                 <option value="spend_desc">Maior investimento</option>
                 <option value="remaining_asc">Menor saldo (dias)</option>
                 <option value="cpl_desc">Maior CPL</option>
@@ -886,7 +1088,7 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
             </div>
 
             {/* Campo de busca */}
-            <div className="relative flex-1 sm:w-56">
+            <div className="relative flex-1 sm:flex-none sm:w-64">
               <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
@@ -980,6 +1182,8 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
               item.cps != null &&
               item.cps > effectiveMetaCps;
             const zeroToday = isZeroSpendToday(item);
+            const daysWithoutSale = getEffectiveDaysWithoutSale(item);
+            const showNoSaleBadge = daysWithoutSale !== null && daysWithoutSale >= 3;
 
             const topBarColor =
               healthLevel === 'CRITICO'
@@ -1025,12 +1229,43 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
                       />
 
                       <div className="min-w-0 flex-1">
-                        <h3
-                          className="font-extrabold text-zinc-950 text-sm truncate leading-tight"
-                          title={item.name}
-                        >
-                          {item.name}
-                        </h3>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <h3
+                            className="font-extrabold text-zinc-950 text-sm truncate leading-tight"
+                            title={item.name}
+                          >
+                            {item.name}
+                          </h3>
+                          {showNoSaleBadge && (
+                            <span
+                              title={
+                                (item.last_sale_date
+                                  ? `Última consulta no Goals: ${formatIsoDateBr(item.last_sale_date)}`
+                                  : 'Sem consulta registrada no período monitorado no Goals') +
+                                (item.monthly_consultas !== null && item.monthly_consultas !== undefined
+                                  ? ` • Consultas no mês: ${item.monthly_consultas}`
+                                  : '') +
+                                (item.sales_synced_at
+                                  ? ` • Vistoria: ${new Date(item.sales_synced_at).toLocaleString('pt-BR')}`
+                                  : '')
+                              }
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0 ${
+                                daysWithoutSale >= 14
+                                  ? 'bg-red-100 text-red-800 border-red-300'
+                                  : daysWithoutSale >= 7
+                                  ? 'bg-red-50 text-red-700 border-red-200'
+                                  : 'bg-orange-50 text-orange-700 border-orange-200'
+                              }`}
+                            >
+                              <XCircle className="w-2.5 h-2.5 shrink-0" />
+                              <span>
+                                {daysWithoutSale >= 365
+                                  ? 'Sem venda (+12m)'
+                                  : `Sem venda há ${daysWithoutSale} ${daysWithoutSale === 1 ? 'dia' : 'dias'}`}
+                              </span>
+                            </span>
+                          )}
+                        </div>
                         <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-[11px] text-zinc-500">
                           {item.manager_name && (
                             <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-zinc-100 border border-zinc-200 text-zinc-800 font-bold text-[10px]">
