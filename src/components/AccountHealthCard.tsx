@@ -10,30 +10,19 @@ import {
   Target,
   User,
   UserPlus,
-  Wallet,
-  XCircle
+  Wallet
 } from 'lucide-react';
 import { MetaAccountCarteiraItem } from '../types/meta';
 import { getAccountStatusInfo } from '../services/metaCore';
 import {
   DEFAULT_ALERT_DAYS_THRESHOLD,
-  DEFAULT_META_CPS,
-  DailySaleRecord
+  DEFAULT_META_CPS
 } from '../services/clientConfigService';
 import { formatCurrency, formatNumber } from '../utils/formatters';
 
-function formatIsoDateBr(iso?: string | null): string {
-  if (!iso) return '—';
-  const [y, m, d] = iso.slice(0, 10).split('-');
-  if (!y || !m || !d) return iso;
-  return `${d}/${m}/${y}`;
-}
-
 export interface AccountHealthCardProps {
   item: MetaAccountCarteiraItem;
-  daysWithoutSale: number | null;
   zeroToday: boolean;
-  dailySalesHistory?: DailySaleRecord[];
   isCopiedCharge: boolean;
   onCopyRecharge: (item: MetaAccountCarteiraItem) => void;
   onOpenConfig: (
@@ -44,9 +33,7 @@ export interface AccountHealthCardProps {
 
 export const AccountHealthCard: React.FC<AccountHealthCardProps> = React.memo(({
   item,
-  daysWithoutSale,
   zeroToday,
-  dailySalesHistory,
   isCopiedCharge,
   onCopyRecharge,
   onOpenConfig
@@ -74,14 +61,6 @@ export const AccountHealthCard: React.FC<AccountHealthCardProps> = React.memo(({
     effectiveMetaCps > 0 &&
     item.cps != null &&
     item.cps > effectiveMetaCps;
-  const showNoSaleBadge = daysWithoutSale !== null && daysWithoutSale >= 3;
-  const daysWithSalesStr =
-    dailySalesHistory && dailySalesHistory.length > 0
-      ? dailySalesHistory
-          .filter(d => d.consultas > 0)
-          .map(d => `${d.sale_date.slice(8, 10)}/${d.sale_date.slice(5, 7)} (${d.consultas})`)
-          .join(', ')
-      : '';
   const isGoalsLeads = item.leads_source === 'goals';
   const goalsLeadsDailyStr =
     isGoalsLeads && item.goals_leads_daily && item.goals_leads_daily.length > 0
@@ -140,36 +119,6 @@ export const AccountHealthCard: React.FC<AccountHealthCardProps> = React.memo(({
                 >
                   {item.name}
                 </h3>
-                {showNoSaleBadge && (
-                  <span
-                    title={
-                      (item.last_sale_date
-                        ? `Última consulta no Goals: ${formatIsoDateBr(item.last_sale_date)}`
-                        : 'Sem consulta registrada no período monitorado no Goals') +
-                      (item.monthly_consultas !== null && item.monthly_consultas !== undefined
-                        ? ` • Consultas no mês (Vendas do Dia): ${item.monthly_consultas}`
-                        : '') +
-                      (daysWithSalesStr ? ` • Dias c/ venda: ${daysWithSalesStr}` : '') +
-                      (item.sales_synced_at
-                        ? ` • Vistoria: ${new Date(item.sales_synced_at).toLocaleString('pt-BR')}`
-                        : '')
-                    }
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0 ${
-                      daysWithoutSale >= 14
-                        ? 'bg-red-100 text-red-800 border-red-300'
-                        : daysWithoutSale >= 7
-                        ? 'bg-red-50 text-red-700 border-red-200'
-                        : 'bg-orange-50 text-orange-700 border-orange-200'
-                    }`}
-                  >
-                    <XCircle className="w-2.5 h-2.5 shrink-0" />
-                    <span>
-                      {daysWithoutSale >= 365
-                        ? 'Sem venda (+12m)'
-                        : `Sem venda há ${daysWithoutSale} ${daysWithoutSale === 1 ? 'dia' : 'dias'}`}
-                    </span>
-                  </span>
-                )}
               </div>
               <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-[11px] text-zinc-500">
                 {item.manager_name && (
