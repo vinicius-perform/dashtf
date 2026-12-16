@@ -1,11 +1,13 @@
 import React from 'react';
 import {
+  AlertTriangle,
   Check,
   Copy,
   CreditCard,
   ExternalLink,
   Instagram,
   MessageSquare,
+  RefreshCw,
   Settings2,
   Target,
   User,
@@ -24,6 +26,8 @@ export interface AccountHealthCardProps {
   item: MetaAccountCarteiraItem;
   zeroToday: boolean;
   isCopiedCharge: boolean;
+  isRefreshing?: boolean;
+  onRefreshAccount?: (item: MetaAccountCarteiraItem) => void;
   onCopyRecharge: (item: MetaAccountCarteiraItem) => void;
   onOpenConfig: (
     item: MetaAccountCarteiraItem,
@@ -35,6 +39,8 @@ export const AccountHealthCard: React.FC<AccountHealthCardProps> = React.memo(({
   item,
   zeroToday,
   isCopiedCharge,
+  isRefreshing = false,
+  onRefreshAccount,
   onCopyRecharge,
   onOpenConfig
 }) => {
@@ -180,6 +186,14 @@ export const AccountHealthCard: React.FC<AccountHealthCardProps> = React.memo(({
                 {reason.label}
               </span>
             ))}
+          </div>
+        )}
+
+        {/* DIAGNÓSTICO VISÍVEL DE ERRO DE SINCRONIZAÇÃO */}
+        {item.sync_error && (
+          <div className="rounded-lg px-2.5 py-1.5 bg-amber-50/90 border border-amber-200/90 text-[11px] text-amber-900 flex items-start gap-1.5 leading-snug">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+            <span className="min-w-0 break-words">{item.sync_error}</span>
           </div>
         )}
 
@@ -564,6 +578,20 @@ export const AccountHealthCard: React.FC<AccountHealthCardProps> = React.memo(({
             <ExternalLink className="w-3.5 h-3.5" />
             <span>Abrir no Gerenciador</span>
           </a>
+
+          {onRefreshAccount && (
+            <button
+              type="button"
+              onClick={() => onRefreshAccount(item)}
+              disabled={isRefreshing}
+              className="p-2 rounded-xl bg-zinc-50 hover:bg-zinc-100 border border-zinc-200 text-zinc-600 hover:text-zinc-950 transition-colors cursor-pointer disabled:opacity-50"
+              title="Atualizar saldo e métricas desta conta agora na Meta API"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin text-zinc-900' : ''}`}
+              />
+            </button>
+          )}
 
           <button
             type="button"

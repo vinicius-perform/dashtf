@@ -76,7 +76,11 @@ export function parseAvailableBalanceFromDisplayString(
 
   const match =
     text.match(/(?:R\$|US\$|\$|BRL|USD)\s*([\d.,]+)/i) ||
-    text.match(/\(\s*(?:R\$|US\$|\$)?\s*([\d.,]+)\s*(?:BRL|USD)?\s*\)/i);
+    text.match(/\(\s*(?:R\$|US\$|\$)?\s*([\d.,]+)\s*(?:BRL|USD)?\s*\)/i) ||
+    text.match(/([\d.,]+)\s*(?:BRL|USD)/i) ||
+    (hasBalanceHint
+      ? text.match(/(?:saldo|dispon[ií]vel|available|balance|restante)\s*[:\-]?\s*([\d.,]+)/i)
+      : null);
 
   if (!match || !match[1]) return null;
   const rawNum = match[1].trim();

@@ -30,6 +30,7 @@ import {
 import { DateRange } from './DateRangePicker';
 import {
   buildControlTowerSnapshotKey,
+  clearAccountCarteiraCache,
   evaluateAccountHealth,
   fetchCarteiraAccounts,
   getControlTowerSnapshotEntry,
@@ -130,8 +131,10 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
   const [configModalAccount, setConfigModalAccount] = useState<MetaAccountCarteiraItem | null>(null);
   const [configModalFocus, setConfigModalFocus] = useState<'claude_url' | 'meta_cpl' | 'general'>('general');
 
-  // Feedback de cópia de cobrança pré-paga
+  // Feedback de cópia de cobrança pré-paga e refresh individual por card
   const [copiedChargeId, setCopiedChargeId] = useState<string | null>(null);
+  const [refreshingAccountIds, setRefreshingAccountIds] = useState<Record<string, boolean>>({});
+  const refreshingIdsRef = useRef<Set<string>>(new Set());
 
   // Refs estáveis para evitar abortar/re-disparar sync da Meta API quando metadados secundários revalidam no Supabase
   const metaConfigRef = useRef(metaConfig);
@@ -497,10 +500,12 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
             if (item.meta_available_balance != null) {
               nextBalance = item.meta_available_balance;
               const maxNetAfterTax = parseFloat((item.meta_available_balance * 0.8785).toFixed(2));
-              nextNetBalance =
-                item.spend_cap_remaining != null
-                  ? Math.max(0, parseFloat(Math.min(item.spend_cap_remaining, maxNetAfterTax).toFixed(2)))
-                  : maxNetAfterTax;
+              const capTracksPositive =
+                item.spend_cap_remaining != null &&
+                (item.meta_available_balance <= 0 || item.spend_cap_remaining > 1);
+              nextNetBalance = capTracksPositive
+                ? Math.max(0, parseFloat(Math.min(item.spend_cap_remaining!, maxNetAfterTax).toFixed(2)))
+                : maxNetAfterTax;
               nextTaxReserve = Math.max(0, parseFloat((nextBalance - nextNetBalance).toFixed(2)));
               nextBalanceSource = 'meta_display';
             } else if (item.spend_cap_remaining != null) {
@@ -625,6 +630,64 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
     setCopiedChargeId(item.id);
     setTimeout(() => setCopiedChargeId(null), 2200);
   }, []);
+
+  const handleRefreshSingleAccount = useCallback(
+    async (targetItem: MetaAccountCarteiraItem) => {
+      if (refreshingIdsRef.current.has(targetItem.id)) return;
+      refreshingIdsRef.current.add(targetItem.id);
+      setRefreshingAccountIds(prev => ({ ...prev, [targetItem.id]: true }));
+
+      try {
+        clearAccountCarteiraCache(targetItem.id);
+        const existingAcc = accountsToSyncRef.current.find(a => a.id === targetItem.id);
+        const targetAcc: MetaAdAccount = existingAcc || {
+          id: targetItem.id,
+          raw_id: targetItem.raw_id,
+          name: targetItem.name,
+          account_status: targetItem.account_status,
+          disable_reason: targetItem.disable_reason,
+          currency: targetItem.currency,
+          timezone_name: targetItem.timezone_name,
+          business_id: targetItem.business_id,
+          business_name: targetItem.business_name,
+          is_prepay_account: targetItem.is_prepay_account,
+          funding_source: targetItem.funding_source,
+          funding_source_details: targetItem.funding_source_details,
+          balance: targetItem.balance,
+          amount_spent: targetItem.amount_spent,
+          spend_cap: targetItem.spend_cap
+        };
+
+        const activeConfig = metaConfigRef.current || getSavedMetaConfig();
+        const refreshedList = await fetchCarteiraAccounts(activeConfig, [targetAcc], dateRange, {
+          forceRefresh: false,
+          extraBms: extraBmsRef.current,
+          accountTokenMap: accountTokenMapRef.current,
+          clientConfigsMap: isConfigsReady ? clientConfigsMapRef.current : undefined
+        });
+
+        const refreshed = refreshedList[0];
+        if (refreshed) {
+          setItems(prev => {
+            const next = prev.map(it => (it.id === refreshed.id ? refreshed : it));
+            const sorted = sortByHealthPriority(next);
+            saveControlTowerSnapshot(snapshotKey, sorted);
+            return sorted;
+          });
+        }
+      } catch (err) {
+        console.error(`Erro ao atualizar conta ${targetItem.id}:`, err);
+      } finally {
+        refreshingIdsRef.current.delete(targetItem.id);
+        setRefreshingAccountIds(prev => {
+          const next = { ...prev };
+          delete next[targetItem.id];
+          return next;
+        });
+      }
+    },
+    [dateRange, isConfigsReady, snapshotKey]
+  );
 
   const openConfigModal = useCallback((
     item: MetaAccountCarteiraItem,
@@ -1007,6 +1070,8 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
               item={item}
               zeroToday={isZeroSpendToday(item)}
               isCopiedCharge={copiedChargeId === item.id}
+              isRefreshing={Boolean(refreshingAccountIds[item.id])}
+              onRefreshAccount={handleRefreshSingleAccount}
               onCopyRecharge={handleCopyRechargeMessage}
               onOpenConfig={openConfigModal}
             />

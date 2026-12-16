@@ -45,14 +45,18 @@ const META_BATCH_MAX_SUBREQUESTS = 12; // Até 6 contas cold (12 sub-req) ou 12 
 const META_BATCH_PARALLEL_WAVES = 3; // 3 Batch POSTs simultâneos (~18–36 contas por onda)
 const WORKER_PACE_MS = 20;
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 min para insights de período
-const BASELINE_TTL_MS = 15 * 60 * 1000; // 15 min para metadados/campanhas/7d (persistido em localStorage)
-const SNAPSHOT_FRESH_TTL_MS = 3 * 60 * 1000; // 3 min: troca de aba/gestor instantânea (0ms, 0 chamadas)
+const BASELINE_TTL_MS = 3 * 60 * 1000; // 3 min para saldo/metadados (recargas PIX aparecem rapidamente!)
+const SNAPSHOT_FRESH_TTL_MS = 60 * 1000; // 60s: troca rápida de aba sem chamadas extras, mas sem congelar recargas
 const SNAPSHOT_STALE_TTL_MS = 60 * 60 * 1000; // 60 min: hidratação SWR instantânea ao reabrir o site
 
 const SPEND_CACHE_KEY = 'dashtf_carteira_spend_cache';
-const PERIOD_SESSION_KEY = 'dashtf_carteira_period_cache_v8';
-const BASELINE_STORAGE_KEY = 'dashtf_carteira_baseline_cache_v9';
-const SNAPSHOT_STORAGE_PREFIX = 'dashtf_ct_snapshot_v9_';
+const PERIOD_SESSION_KEY = 'dashtf_carteira_period_cache_v10';
+const BASELINE_STORAGE_KEY = 'dashtf_carteira_baseline_cache_v10';
+const SNAPSHOT_STORAGE_PREFIX = 'dashtf_ct_snapshot_v10_';
+
+const SPEND_POSITIVE_FILTER = JSON.stringify([
+  { field: 'spend', operator: 'GREATER_THAN', value: 0 }
+]);
 
 // Alíquota oficial de impostos da Meta no Brasil (ISS 2,9% + PIS/COFINS 9,25% = 12,15% sobre o total / 13,83% sobre a mídia)
 export const META_BR_TAX_RATE_ON_GROSS = DEFAULT_META_TAX_PERCENT / 100; // 0.1215
@@ -206,6 +210,22 @@ export function clearCarteiraCache(): void {
 }
 
 /**
+ * Limpa o cache apenas de UMA conta específica (usado no botão ↻ individual do card).
+ */
+export function clearAccountCarteiraCache(accountId: string): void {
+  const normId = normalizeAccountId(accountId);
+  if (!normId) return;
+  hydrateSessionCaches();
+  for (const k of Array.from(periodInsightCache.keys())) {
+    if (k.startsWith(`${normId}::`)) periodInsightCache.delete(k);
+  }
+  for (const k of Array.from(baselineCache.keys())) {
+    if (k.startsWith(`${normId}::`)) baselineCache.delete(k);
+  }
+  persistSessionCaches();
+}
+
+/**
  * Snapshot instantâneo SWR (0ms) da Torre de Controle em localStorage por seleção de contas + período.
  */
 export function buildControlTowerSnapshotKey(
@@ -239,10 +259,19 @@ export function getControlTowerSnapshotEntry(key: string): ControlTowerSnapshotE
       localStorage.removeItem(key);
       return null;
     }
+    // Nunca pula revalidação em background se alguma conta estava com erro de sync ou saldo pré-pago zerado
+    const hasNeedsImmediateCheck = parsed.items.some(
+      it =>
+        Boolean(it.sync_error) ||
+        (it.is_prepay_account &&
+          !it.is_hybrid_payment &&
+          it.balance_source !== 'unavailable' &&
+          (it.net_available_balance ?? it.balance) <= 0)
+    );
     return {
       items: parsed.items,
       savedAt: parsed.savedAt,
-      isFresh: age < SNAPSHOT_FRESH_TTL_MS
+      isFresh: age < SNAPSHOT_FRESH_TTL_MS && !hasNeedsImmediateCheck
     };
   } catch {
     return null;
@@ -282,12 +311,19 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function isMetaRateLimitError(err: any): boolean {
+function isMetaTransientRetryableError(err: any): boolean {
   const status = err?.response?.status;
   const code = err?.response?.data?.error?.code;
   const subcode = err?.response?.data?.error?.error_subcode;
   return (
+    err?.code === 'ECONNABORTED' ||
     status === 429 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    code === 1 ||
+    code === 2 ||
     code === 4 ||
     code === 17 ||
     code === 32 ||
@@ -298,12 +334,38 @@ function isMetaRateLimitError(err: any): boolean {
 }
 
 /**
- * Chamada GET resiliente à Meta Graph API via fetch nativo com retry automático e backoff em rate limit.
+ * Formata erros da Meta Graph API em uma descrição curta e acionável em Português.
+ */
+function formatReadableSyncError(err: any): string {
+  const metaErr = err?.response?.data?.error;
+  const code = metaErr?.code;
+  const rawMsg = String(metaErr?.message || err?.message || 'Erro ao consultar Meta API');
+
+  if (code === 200 || code === 10 || /has NOT grant ads_management or ads_read|permission/i.test(rawMsg)) {
+    return 'Sem permissão na Meta (#200) — conceda acesso ao seu perfil do Facebook nesta conta/BM';
+  }
+  if (code === 190 || /Error validating access token|Session has expired/i.test(rawMsg)) {
+    return 'Token do Facebook expirado (#190) — reconecte em BMs & Clientes';
+  }
+  if (code === 4 || code === 17 || code === 32 || code === 613 || code === 80004) {
+    return `Limite temporário da Meta (#${code}) — clique em ↻ para tentar novamente`;
+  }
+  if (code === 1 || /reduce the amount of data/i.test(rawMsg)) {
+    return 'Volume alto de campanhas na Meta (#1) — clique em ↻ ou reduza o período';
+  }
+  if (err?.code === 'ECONNABORTED' || /tempo limite/i.test(rawMsg)) {
+    return 'Tempo limite excedido na Meta API — clique em ↻ para tentar novamente';
+  }
+  return rawMsg.length > 140 ? `${rawMsg.slice(0, 137)}...` : rawMsg;
+}
+
+/**
+ * Chamada GET resiliente à Meta Graph API via fetch nativo com retry automático e backoff em erros transitórios.
  */
 async function metaGetWithRetry(
   url: string,
   params: Record<string, any>,
-  timeoutMs = 10000,
+  timeoutMs = 13000,
   maxRetries = 2
 ): Promise<any> {
   let attempt = 0;
@@ -311,10 +373,10 @@ async function metaGetWithRetry(
     try {
       return await metaFetchJson(url, params, timeoutMs);
     } catch (err: any) {
-      if (attempt < maxRetries && isMetaRateLimitError(err)) {
+      if (attempt < maxRetries && isMetaTransientRetryableError(err)) {
         attempt++;
-        const backoffMs = 1100 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 250);
-        console.warn(`⏳ [META RATE LIMIT] Retry #${attempt} em ${backoffMs}ms para ${url}`);
+        const backoffMs = 900 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 250);
+        console.warn(`⏳ [META RETRY] Tentativa #${attempt} em ${backoffMs}ms para ${url}`);
         await sleep(backoffMs);
         continue;
       }
@@ -868,6 +930,14 @@ export function classifyCampaignForCpl(
     }
     if (/lead|mensag|wpp|whats|direct|convers[aã]o|rmkt|capt|agend|contato/i.test(campName)) {
       return { category: 'CONVERSION', subtype: 'MESSAGING' };
+    }
+    // Fallback em nível de conta (quando insights por campanha falharam e caiu no nível da conta):
+    // contabiliza o gasto no CPL para não zerar o cálculo de clientes com leads do Goals.
+    if (!row.campaign_id && !objective && (row.spend || 0) > 0) {
+      return {
+        category: 'CONVERSION',
+        subtype: metrics.totalConversas > metrics.totalLeads ? 'MESSAGING' : 'LEAD'
+      };
     }
   }
 
@@ -1518,8 +1588,17 @@ export async function fetchCarteiraAccounts(
 
     const pCached = !options?.forceRefresh ? periodInsightCache.get(periodCacheKey) : undefined;
     const bCached = !options?.forceRefresh ? baselineCache.get(baselineCacheKey) : undefined;
+    const cachedIsZeroPrepay = Boolean(
+      bCached?.freshAccountMeta?.is_prepay_account &&
+        !bCached?.freshAccountMeta?.is_hybrid_payment &&
+        (bCached.freshAccountMeta.meta_available_balance ?? 0) <= 0
+    );
     const needsPeriod = !pCached || nowBatch - pCached.fetchedAt >= CACHE_TTL_MS;
-    const needsBase = !bCached || nowBatch - bCached.fetchedAt >= BASELINE_TTL_MS;
+    const needsBase =
+      !bCached ||
+      !bCached.freshAccountMeta ||
+      nowBatch - bCached.fetchedAt >= BASELINE_TTL_MS ||
+      (cachedIsZeroPrepay && nowBatch - bCached.fetchedAt >= 30 * 1000);
 
     if (needsPeriod || needsBase) {
       const list = pendingByToken.get(token) || [];
@@ -1545,6 +1624,7 @@ export async function fetchCarteiraAccounts(
     anyNetworkCall = true;
     const encodedTimeRange = encodeURIComponent(dateParams.time_range);
     const encodedPeriodFields = encodeURIComponent(PERIOD_INSIGHTS_FIELDS);
+    const encodedSpendFilter = encodeURIComponent(SPEND_POSITIVE_FILTER);
 
     interface BatchChunkJob {
       token: string;
@@ -1572,7 +1652,7 @@ export async function fetchCarteiraAccounts(
         if (entry.needsPeriod) {
           currentReqs.push({
             method: 'GET',
-            relative_url: `${entry.actId}/insights?level=campaign&limit=200&fields=${encodedPeriodFields}&time_range=${encodedTimeRange}`
+            relative_url: `${entry.actId}/insights?level=campaign&limit=200&filtering=${encodedSpendFilter}&fields=${encodedPeriodFields}&time_range=${encodedTimeRange}`
           });
           currentMap.push({ entry, kind: 'period' });
         }
@@ -1704,7 +1784,18 @@ export async function fetchCarteiraAccounts(
       }
 
       let baseCached = baselineCache.get(baselineCacheKey);
-      if (baseCached && now - baseCached.fetchedAt >= BASELINE_TTL_MS) {
+      const cachedZeroPrepayStale = Boolean(
+        baseCached?.freshAccountMeta?.is_prepay_account &&
+          !baseCached?.freshAccountMeta?.is_hybrid_payment &&
+          (baseCached.freshAccountMeta.meta_available_balance ?? 0) <= 0 &&
+          now - baseCached.fetchedAt >= 30 * 1000
+      );
+      if (
+        baseCached &&
+        (!baseCached.freshAccountMeta ||
+          now - baseCached.fetchedAt >= BASELINE_TTL_MS ||
+          cachedZeroPrepayStale)
+      ) {
         baseCached = undefined;
       }
 
@@ -1734,12 +1825,13 @@ export async function fetchCarteiraAccounts(
 
           const promises: Array<Promise<any>> = [];
 
-          // (A) Insights em NÍVEL DE CAMPANHA no período selecionado (inclui `conversions` para Contatos no site e `instagram_profile_follow`!)
+          // (A) Insights em NÍVEL DE CAMPANHA (com filtro spend > 0 para evitar erro #1) + 4º fallback no nível da conta
           const periodPromiseIdx = !periodCached
             ? promises.push(
                 metaGetWithRetry(`${GRAPH_API_BASE}/${actId}/insights`, {
                   access_token: token,
                   level: 'campaign',
+                  filtering: SPEND_POSITIVE_FILTER,
                   fields:
                     'campaign_id,campaign_name,objective,spend,impressions,clicks,inline_link_clicks,instagram_profile_follow,instagram_profile_visits,actions,conversions,cost_per_action_type',
                   limit: 200,
@@ -1748,6 +1840,7 @@ export async function fetchCarteiraAccounts(
                   metaGetWithRetry(`${GRAPH_API_BASE}/${actId}/insights`, {
                     access_token: token,
                     level: 'campaign',
+                    filtering: SPEND_POSITIVE_FILTER,
                     fields:
                       'campaign_id,campaign_name,objective,spend,impressions,clicks,inline_link_clicks,actions,conversions,cost_per_action_type',
                     limit: 200,
@@ -1757,10 +1850,20 @@ export async function fetchCarteiraAccounts(
                       access_token: token,
                       level: 'campaign',
                       fields:
-                        'campaign_id,campaign_name,objective,spend,impressions,clicks,inline_link_clicks,actions,cost_per_action_type',
-                      limit: 200,
+                        'campaign_id,campaign_name,objective,spend,impressions,clicks,actions',
+                      limit: 100,
                       ...dateParams
-                    })
+                    }).catch(() =>
+                      metaGetWithRetry(
+                        `${GRAPH_API_BASE}/${actId}/insights`,
+                        {
+                          access_token: token,
+                          fields: 'spend,impressions,clicks,actions,conversions',
+                          ...dateParams
+                        },
+                        15000
+                      )
+                    )
                   )
                 )
               ) - 1
@@ -1822,7 +1925,7 @@ export async function fetchCarteiraAccounts(
                     metaGetWithRetry(`${GRAPH_API_BASE}/${actId}`, {
                       access_token: token,
                       fields: 'account_status,timezone_name,balance,amount_spent,spend_cap,is_prepay_account'
-                    }).catch(() => null)
+                    })
                   )
                 )
               ) - 1
@@ -1861,9 +1964,7 @@ export async function fetchCarteiraAccounts(
                 fetchedAt: now
               });
             } else {
-              const metaErr = resA.reason?.response?.data?.error;
-              syncError =
-                metaErr?.message || resA.reason?.message || 'Erro ao consultar insights na Meta API';
+              syncError = formatReadableSyncError(resA.reason);
             }
           }
 
@@ -1907,6 +2008,8 @@ export async function fetchCarteiraAccounts(
                   business_name: rawMeta.business?.name || acc.business_name
                 };
                 effectiveAccount = { ...acc, ...freshMetaPatch };
+              } else if (resD.status === 'rejected' && !syncError) {
+                syncError = formatReadableSyncError(resD.reason);
               }
             }
 
@@ -2016,22 +2119,24 @@ export async function fetchCarteiraAccounts(
               }
             }
 
-            baselineCache.set(baselineCacheKey, {
-              spendToday,
-              avgDailySpend7d,
-              activeDaysSpend7d,
-              daysWithSpend7d,
-              activeCampaignsCount,
-              activeDailyBudget,
-              campaignsLoaded,
-              campaignMetaMap,
-              freshAccountMeta: freshMetaPatch,
-              fetchedAt: now
-            });
+            // Só grava em baselineCache se conseguimos carregar metadados reais da conta (evita envenenar cache com falha!)
+            if (freshMetaPatch) {
+              baselineCache.set(baselineCacheKey, {
+                spendToday,
+                avgDailySpend7d,
+                activeDaysSpend7d,
+                daysWithSpend7d,
+                activeCampaignsCount,
+                activeDailyBudget,
+                campaignsLoaded,
+                campaignMetaMap,
+                freshAccountMeta: freshMetaPatch,
+                fetchedAt: now
+              });
+            }
           }
         } catch (err: any) {
-          const metaErr = err?.response?.data?.error;
-          syncError = metaErr?.message || err?.message || 'Erro ao sincronizar conta na Meta API';
+          syncError = formatReadableSyncError(err);
           console.warn(`Erro ao consultar dados da conta ${normId}:`, syncError);
         }
       }
@@ -2156,6 +2261,7 @@ export async function fetchCarteiraAccounts(
 
           const hasUnsettledMultiDayCycle =
             !isMetaTrackingNetOnCap &&
+            (avgDailySpend7d > 0 || spendToday > 0) &&
             rawApiBalance > Math.max(spendToday * 1.25, 25);
 
           const accruedCycleTax = hasUnsettledMultiDayCycle
@@ -2166,10 +2272,15 @@ export async function fetchCarteiraAccounts(
           const grossAfterPendingTax = Math.max(0, balance - accruedCycleTax);
           const maxNetFromDisplay = parseFloat((grossAfterPendingTax * META_BR_NET_FACTOR).toFixed(2));
 
-          netAvailableBalance =
-            spendCapRemaining !== null
-              ? Math.max(0, parseFloat(Math.min(spendCapRemaining, maxNetFromDisplay).toFixed(2)))
-              : maxNetFromDisplay;
+          // IMPORTANTE: Se a Meta informa saldo PIX positivo em `display_string` (> R$ 0), mas o `spend_cap`
+          // manual/antigo está zerado (<= R$ 1) ou atrasado pós-recarga, NÃO zeramos o saldo líquido exibido!
+          // O alerta de `Limite de gastos atingido` (SPEND_CAP_REACHED) avisa separadamente sobre o spend_cap.
+          const spendCapTracksPositiveBalance =
+            spendCapRemaining !== null && (balance <= 0 || spendCapRemaining > 1);
+
+          netAvailableBalance = spendCapTracksPositiveBalance
+            ? Math.max(0, parseFloat(Math.min(spendCapRemaining, maxNetFromDisplay).toFixed(2)))
+            : maxNetFromDisplay;
 
           estimatedTaxReserve = Math.max(
             0,
