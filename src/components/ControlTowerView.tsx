@@ -585,6 +585,7 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
         let nextPaymentLabel = item.payment_label;
         let nextBalance = item.balance;
         let nextNetBalance = item.net_available_balance ?? null;
+        let nextTaxReserve = item.estimated_tax_reserve ?? null;
         let nextBalanceSource = item.balance_source;
 
         if (updatedCfg.payment_mode === 'prepay') {
@@ -594,17 +595,22 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
             nextPaymentLabel = 'Pré-pago (PIX / Boleto)';
             if (item.meta_available_balance != null) {
               nextBalance = item.meta_available_balance;
-              nextNetBalance = item.spend_cap_remaining != null
-                ? Math.min(item.spend_cap_remaining, item.meta_available_balance)
-                : parseFloat((item.meta_available_balance * 0.8785).toFixed(2));
+              const maxNetAfterTax = parseFloat((item.meta_available_balance * 0.8785).toFixed(2));
+              nextNetBalance =
+                item.spend_cap_remaining != null
+                  ? Math.max(0, parseFloat(Math.min(item.spend_cap_remaining, maxNetAfterTax).toFixed(2)))
+                  : maxNetAfterTax;
+              nextTaxReserve = Math.max(0, parseFloat((nextBalance - nextNetBalance).toFixed(2)));
               nextBalanceSource = 'meta_display';
             } else if (item.spend_cap_remaining != null) {
               nextBalance = item.spend_cap_remaining;
               nextNetBalance = item.spend_cap_remaining;
+              nextTaxReserve = parseFloat((item.spend_cap_remaining * (0.1215 / 0.8785)).toFixed(2));
               nextBalanceSource = 'meta_spend_cap';
             } else {
               nextBalance = 0;
               nextNetBalance = null;
+              nextTaxReserve = null;
               nextBalanceSource = 'unavailable';
             }
           }
@@ -675,6 +681,7 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
           is_hybrid_payment: nextIsHybrid,
           balance: nextBalance,
           net_available_balance: nextNetBalance,
+          estimated_tax_reserve: nextTaxReserve,
           balance_source: nextBalanceSource,
           payment_label: nextPaymentLabel,
           remaining_days: nextRemainingDays,
@@ -700,10 +707,17 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
       item.remaining_days !== null && item.remaining_days < 99
         ? `~${item.remaining_days.toFixed(1)} dia(s)`
         : 'poucos dias';
+    const netBal = item.net_available_balance ?? item.balance;
+    const grossNote =
+      item.balance_source === 'meta_display' &&
+      item.balance > 0 &&
+      Math.abs(item.balance - netBal) >= 1
+        ? ` (bruto ${formatCurrency(item.balance)} já descontando 12,15% de impostos da Meta)`
+        : '';
     const msg =
       `Olá! Tudo bem? Passando para avisar sobre o saldo da conta de anúncios *${item.name}*:\n\n` +
-      `💳 Saldo atual estimado: *${formatCurrency(item.balance)}*\n` +
-      `⏱️ Previsão de duração: *${diasTxt}* (ritmo médio de ${formatCurrency(item.daily_budget)}/dia)\n\n` +
+      `💳 Saldo líquido disponível p/ anúncios: *${formatCurrency(netBal)}*${grossNote}\n` +
+      `⏱️ Previsão real de duração: *${diasTxt}* (ritmo médio de ${formatCurrency(item.daily_budget)}/dia em mídia)\n\n` +
       `Podemos providenciar o próximo abastecimento (PIX/Boleto) para evitar que as campanhas pausem? 🚀`;
 
     navigator.clipboard.writeText(msg).catch(() => {});

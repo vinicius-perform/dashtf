@@ -436,14 +436,24 @@ export const AccountHealthCard: React.FC<AccountHealthCardProps> = React.memo(({
                 : 'bg-zinc-50 border-zinc-200/80'
             }`}
             title={
-              `Vistoria Meta: ${item.funding_source_details?.display_string || item.payment_label || 'Pré-pago'}` +
-              (item.net_available_balance != null
-                ? ` • Líq. p/ anúncios: ${formatCurrency(item.net_available_balance)}`
+              `Saldo líquido real p/ anúncios: ${formatCurrency(item.net_available_balance ?? item.balance)}` +
+              (item.balance_source === 'meta_display' && item.balance > 0
+                ? `\nSaldo bruto na Meta: ${formatCurrency(item.balance)} (${item.funding_source_details?.display_string || item.payment_label || 'Pré-pago'})`
+                : `\nVistoria Meta: ${item.funding_source_details?.display_string || item.payment_label || 'Pré-pago'}`) +
+              ((item.estimated_tax_reserve ?? 0) > 0
+                ? `\nImpostos Meta (12,15% — ISS 2,9% + PIS/COFINS 9,25%): -${formatCurrency(item.estimated_tax_reserve)}`
+                : '') +
+              ((item.pending_cycle_tax ?? 0) > 0
+                ? ` (inclui ${formatCurrency(item.pending_cycle_tax)} de imposto em aberto do ciclo)`
                 : '') +
               ((item.spend_cap ?? 0) > 0
-                ? ` • Limite conta: ${formatCurrency(item.spend_cap)} (gasto: ${formatCurrency(item.amount_spent)})`
+                ? `\nLimite conta: ${formatCurrency(item.spend_cap)} (gasto: ${formatCurrency(item.amount_spent)})`
                 : '') +
-              ` • Ritmo: ${formatCurrency(item.daily_budget)}/dia • Campanhas ativas: ${item.active_campaigns_count ?? 0}`
+              `\nRitmo: ${formatCurrency(item.daily_budget)}/dia mídia` +
+              (item.gross_daily_burn_rate
+                ? ` (${formatCurrency(item.gross_daily_burn_rate)}/dia bruto c/ imposto)`
+                : '') +
+              ` • Campanhas ativas: ${item.active_campaigns_count ?? 0}`
             }
           >
             <div className="flex items-center justify-between gap-2">
@@ -484,14 +494,16 @@ export const AccountHealthCard: React.FC<AccountHealthCardProps> = React.memo(({
                 </span>
               ) : (
                 <span className="text-zinc-600 truncate">
-                  {item.balance_source === 'meta_spend_cap' ? 'Saldo líq.: ' : 'Saldo: '}
-                  <strong className="text-zinc-950 font-extrabold">{formatCurrency(item.balance)}</strong>
+                  Saldo líq.:{' '}
+                  <strong className="text-zinc-950 font-extrabold">
+                    {formatCurrency(item.net_available_balance ?? item.balance)}
+                  </strong>
                   {item.balance_source === 'meta_display' &&
                     item.net_available_balance != null &&
                     item.balance > 0 &&
                     Math.abs(item.balance - item.net_available_balance) >= 1 && (
                       <span className="text-[10px] text-zinc-400 ml-1">
-                        (líq. {formatCurrency(item.net_available_balance)})
+                        (bruto {formatCurrency(item.balance)})
                       </span>
                     )}
                 </span>

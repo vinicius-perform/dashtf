@@ -122,7 +122,10 @@ export interface MetaAccountCarteiraItem {
   payment_mode?: PaymentModeOverride;
   payment_label?: string;
   meta_available_balance?: number | null; // Saldo bruto informado em funding_source_details.display_string
-  net_available_balance?: number | null; // Saldo líquido real disponível para anúncios (sem imposto 12,15%)
+  net_available_balance?: number | null; // Saldo líquido real disponível para anúncios (já descontado 12,15% de ISS + PIS/COFINS e eventual imposto pendente)
+  estimated_tax_reserve?: number | null; // Parcela do saldo bruto que pertence a impostos da Meta (ISS 2,9% + PIS/COFINS 9,25%)
+  pending_cycle_tax?: number | null; // Imposto pendente estimado sobre ciclo não liquidado (13,83% sobre spend pendente)
+  gross_daily_burn_rate?: number | null; // Consumo diário bruto real incluindo impostos (mídia ÷ 0,8785)
   spend_cap_remaining?: number | null; // Limite restante (spend_cap - amount_spent) quando spend_cap > 0
   postpay_unpaid_balance?: number | null; // Fatura/saldo devedor em contas pós-pagas (Cartão)
   balance_source?: 'meta_display' | 'meta_spend_cap' | 'financeiro' | 'unavailable';

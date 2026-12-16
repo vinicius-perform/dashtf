@@ -51,8 +51,13 @@ const SNAPSHOT_STALE_TTL_MS = 60 * 60 * 1000; // 60 min: hidratação SWR instan
 
 const SPEND_CACHE_KEY = 'dashtf_carteira_spend_cache';
 const PERIOD_SESSION_KEY = 'dashtf_carteira_period_cache_v8';
-const BASELINE_STORAGE_KEY = 'dashtf_carteira_baseline_cache_v8';
-const SNAPSHOT_STORAGE_PREFIX = 'dashtf_ct_snapshot_v8_';
+const BASELINE_STORAGE_KEY = 'dashtf_carteira_baseline_cache_v9';
+const SNAPSHOT_STORAGE_PREFIX = 'dashtf_ct_snapshot_v9_';
+
+// Alíquota oficial de impostos da Meta no Brasil (ISS 2,9% + PIS/COFINS 9,25% = 12,15% sobre o total / 13,83% sobre a mídia)
+export const META_BR_TAX_RATE_ON_GROSS = DEFAULT_META_TAX_PERCENT / 100; // 0.1215
+export const META_BR_NET_FACTOR = 1 - META_BR_TAX_RATE_ON_GROSS; // 0.8785
+export const META_BR_TAX_RATE_ON_NET = META_BR_TAX_RATE_ON_GROSS / META_BR_NET_FACTOR; // ~0.138304
 
 const CAMPAIGN_EFFECTIVE_STATUSES = [
   'ACTIVE',
@@ -2103,9 +2108,12 @@ export async function fetchCarteiraAccounts(
         paymentLabel = isPrepay ? 'Pré-pago (PIX / Boleto)' : 'Pós-pago (Cartão)';
       }
 
-      // 5. Cálculo de Saldo Restante (Bruto vs Líquido sem 12,15% de imposto), Limite de Gastos (spend_cap) e Dias Restantes
+      // 5. Cálculo de Saldo Restante (Bruto vs Líquido real descontando ISS 2,9% + PIS/COFINS 9,25% = 12,15%),
+      //    imposto pendente de ciclo não liquidado, Limite de Gastos (spend_cap) e Dias Restantes
       let balance = 0;
       let netAvailableBalance: number | null = null;
+      let estimatedTaxReserve: number | null = null;
+      let pendingCycleTax: number | null = null;
       let postpayUnpaidBalance: number | null = null;
       let balanceSource: 'meta_display' | 'meta_spend_cap' | 'financeiro' | 'unavailable' = 'unavailable';
 
@@ -2117,77 +2125,113 @@ export async function fetchCarteiraAccounts(
         typeof effectiveAccount.amount_spent === 'number'
           ? effectiveAccount.amount_spent
           : parseFloat((effectiveAccount.amount_spent as string) || '0') || 0;
+      const rawApiBalance =
+        typeof effectiveAccount.balance === 'number'
+          ? effectiveAccount.balance
+          : parseFloat((effectiveAccount.balance as string) || '0') || 0;
       const spendCapRemaining =
         numericSpendCap > 0
           ? Math.max(0, parseFloat((numericSpendCap - numericAmountSpent).toFixed(2)))
           : null;
 
       if (isPrepay) {
-        // Prioridade 1: Saldo disponível real informado pela Meta em funding_source_details.display_string (valor BRUTO)
-        // + Saldo LÍQUIDO exato para anúncios via (spend_cap - amount_spent) ou desconto padrão de 12,15% de imposto BR
+        // Prioridade 1: Saldo bruto informado pela Meta em funding_source_details.display_string
+        // Regra tributária Brasil (ISS 2,9% + PIS/COFINS 9,25% = 12,15% sobre bruto / 13,83% sobre mídia):
+        // - O valor útil máximo para anúncios NUNCA ultrapassa `display_string × 0,8785` (mesmo com spend_cap manual maior!).
+        // - Quando a Meta acompanha o líquido no `spend_cap` (`spendCapRemaining / gross <= 0,895`), usamos o menor entre
+        //   `spendCapRemaining` e `gross × 0,8785` (captura também contas onde `spend_cap` já descontou o imposto integral da recarga).
+        // - Quando a Meta NÃO desconta via `spend_cap` e há gasto pendente multi-dia em `balance`, reservamos também
+        //   os 13,83% de imposto em aberto sobre esse ciclo pendente antes de calcular o saldo líquido final.
         if (
           effectiveAccount.meta_available_balance !== null &&
           effectiveAccount.meta_available_balance !== undefined
         ) {
           balance = effectiveAccount.meta_available_balance;
           balanceSource = 'meta_display';
+
+          const isMetaTrackingNetOnCap =
+            spendCapRemaining !== null &&
+            balance > 0 &&
+            spendCapRemaining / balance <= 0.895;
+
+          const hasUnsettledMultiDayCycle =
+            !isMetaTrackingNetOnCap &&
+            rawApiBalance > Math.max(spendToday * 1.25, 25);
+
+          const accruedCycleTax = hasUnsettledMultiDayCycle
+            ? parseFloat((rawApiBalance * META_BR_TAX_RATE_ON_NET).toFixed(2))
+            : 0;
+
+          pendingCycleTax = accruedCycleTax > 0 ? accruedCycleTax : null;
+          const grossAfterPendingTax = Math.max(0, balance - accruedCycleTax);
+          const maxNetFromDisplay = parseFloat((grossAfterPendingTax * META_BR_NET_FACTOR).toFixed(2));
+
           netAvailableBalance =
             spendCapRemaining !== null
-              ? Math.min(spendCapRemaining, balance)
-              : parseFloat((balance * (1 - DEFAULT_META_TAX_PERCENT / 100)).toFixed(2));
+              ? Math.max(0, parseFloat(Math.min(spendCapRemaining, maxNetFromDisplay).toFixed(2)))
+              : maxNetFromDisplay;
+
+          estimatedTaxReserve = Math.max(
+            0,
+            parseFloat((balance - netAvailableBalance).toFixed(2))
+          );
         }
-        // Prioridade 2: Saldo líquido restante direto da Meta (spend_cap - amount_spent) — funciona mesmo quando a BM oculta funding_source_details!
+        // Prioridade 2: Saldo líquido restante direto da Meta (spend_cap - amount_spent) quando a BM oculta display_string
         else if (spendCapRemaining !== null) {
           balance = spendCapRemaining;
           netAvailableBalance = spendCapRemaining;
+          estimatedTaxReserve = parseFloat((spendCapRemaining * META_BR_TAX_RATE_ON_NET).toFixed(2));
           balanceSource = 'meta_spend_cap';
         }
-        // Prioridade 3: Meta não liberou funding_source_details nem spend_cap (NUNCA usar balance_cents nem saldo legado hardcoded!)
+        // Prioridade 3: Meta não liberou funding_source_details nem spend_cap (NUNCA usar saldo legado hardcoded!)
         else {
           balance = 0;
           netAvailableBalance = null;
+          estimatedTaxReserve = null;
           balanceSource = 'unavailable';
         }
 
-        if (finAcc && balanceSource !== 'unavailable' && finAcc.saldoAtualEmConta !== balance) {
-          finAcc.saldoAtualEmConta = balance;
+        if (finAcc && balanceSource !== 'unavailable' && finAcc.saldoAtualEmConta !== (netAvailableBalance ?? balance)) {
+          finAcc.saldoAtualEmConta = netAvailableBalance ?? balance;
           hasFinanceiroUpdates = true;
         }
       } else {
-        const rawBal =
-          typeof effectiveAccount.balance === 'number'
-            ? effectiveAccount.balance
-            : parseFloat((effectiveAccount.balance as string) || '0');
-        postpayUnpaidBalance = !isNaN(rawBal) && rawBal >= 0 ? parseFloat(rawBal.toFixed(2)) : 0;
+        postpayUnpaidBalance = !isNaN(rawApiBalance) && rawApiBalance >= 0 ? parseFloat(rawApiBalance.toFixed(2)) : 0;
         balance = postpayUnpaidBalance;
         balanceSource = 'meta_display';
       }
 
-      // Ritmo diário efetivo (líquido):
-      // Se a conta rodou 5-7 dias na última semana, usa a média de 7d; se rodou 1-4 dias (ex: recém-recarregada), usa média dos dias ativos!
+      // Ritmo diário efetivo (líquido de mídia):
+      // Se houve dias pausados (R$ 0) nos últimos 7d (ex.: pausou por falta de saldo), usa a média dos dias ATIVOS
+      // para não diluir o consumo diário e superestimar os dias restantes!
       const recentDailyRunRate =
-        daysWithSpend7d >= 1 && daysWithSpend7d <= 4 && activeDaysSpend7d > 0
+        daysWithSpend7d >= 1 && daysWithSpend7d < 7 && activeDaysSpend7d > 0
           ? activeDaysSpend7d
           : avgDailySpend7d;
 
       const effectiveBurnRate =
         recentDailyRunRate > 0
-          ? recentDailyRunRate
+          ? Math.max(recentDailyRunRate, spendToday > 0 ? spendToday : 0)
           : activeDailyBudget > 0
           ? activeDailyBudget
           : spendToday > 0
           ? spendToday
           : 0;
 
+      const grossDailyBurnRate =
+        effectiveBurnRate > 0
+          ? parseFloat((effectiveBurnRate / META_BR_NET_FACTOR).toFixed(2))
+          : null;
+
       if (finAcc && avgDailySpend7d > 0 && Math.abs(finAcc.gastoMedioDiario - avgDailySpend7d) >= 1) {
         finAcc.gastoMedioDiario = avgDailySpend7d;
         hasFinanceiroUpdates = true;
       }
 
-      // Dias restantes calculados sempre sobre o SALDO LÍQUIDO (mesma base sem imposto do gasto diário da Meta!)
+      // Dias restantes calculados SEMPRE sobre o SALDO LÍQUIDO REAL (já descontando 12,15% de ISS + PIS/COFINS)
       let remainingDays: number | null = null;
       if (isPrepay && balanceSource !== 'unavailable') {
-        const usableBalance = netAvailableBalance ?? balance;
+        const usableBalance = netAvailableBalance ?? 0;
         if (usableBalance <= 0) {
           remainingDays = 0;
         } else if (effectiveBurnRate > 0) {
@@ -2273,6 +2317,9 @@ export async function fetchCarteiraAccounts(
         payment_label: paymentLabel,
         meta_available_balance: effectiveAccount.meta_available_balance,
         net_available_balance: netAvailableBalance,
+        estimated_tax_reserve: estimatedTaxReserve,
+        pending_cycle_tax: pendingCycleTax,
+        gross_daily_burn_rate: grossDailyBurnRate,
         spend_cap_remaining: spendCapRemaining,
         postpay_unpaid_balance: postpayUnpaidBalance,
         balance_source: balanceSource,
