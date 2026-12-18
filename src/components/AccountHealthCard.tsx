@@ -2,6 +2,7 @@ import React from 'react';
 import {
   AlertTriangle,
   Check,
+  ChevronRight,
   Copy,
   CreditCard,
   ExternalLink,
@@ -27,7 +28,9 @@ export interface AccountHealthCardProps {
   zeroToday: boolean;
   isCopiedCharge: boolean;
   isRefreshing?: boolean;
+  isInvestmentHealthOpen?: boolean;
   onRefreshAccount?: (item: MetaAccountCarteiraItem) => void;
+  onOpenInvestmentHealth?: (item: MetaAccountCarteiraItem) => void;
   onCopyRecharge: (item: MetaAccountCarteiraItem) => void;
   onOpenConfig: (
     item: MetaAccountCarteiraItem,
@@ -40,7 +43,9 @@ export const AccountHealthCard: React.FC<AccountHealthCardProps> = React.memo(({
   zeroToday,
   isCopiedCharge,
   isRefreshing = false,
+  isInvestmentHealthOpen = false,
   onRefreshAccount,
+  onOpenInvestmentHealth,
   onCopyRecharge,
   onOpenConfig
 }) => {
@@ -387,6 +392,84 @@ export const AccountHealthCard: React.FC<AccountHealthCardProps> = React.memo(({
             </button>
           </div>
         </div>
+
+        {/* SAÚDE DO INVESTIMENTO (GATILHO LEVE PARA TOGGLE SIDE PANEL — SOMENTE OPERAÇÕES NO GOALS) */}
+        {item.investment_health && onOpenInvestmentHealth && (() => {
+          const ih = item.investment_health;
+          const hasGapAlert = ih.gap_level === 'ATENCAO' || ih.gap_level === 'ALERTA';
+          const ihDot =
+            ih.level === 'CRITICO'
+              ? 'bg-red-500'
+              : ih.level === 'ATENCAO'
+              ? 'bg-amber-400'
+              : ih.level === 'OTIMO'
+              ? 'bg-emerald-600'
+              : 'bg-emerald-500';
+          const ihPill =
+            ih.level === 'CRITICO'
+              ? 'bg-red-100/90 text-red-700 border-red-200'
+              : ih.level === 'ATENCAO'
+              ? 'bg-amber-100/90 text-amber-800 border-amber-200'
+              : ih.level === 'OTIMO'
+              ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+              : 'bg-emerald-100/90 text-emerald-700 border-emerald-200';
+          const ihBtnTone = isInvestmentHealthOpen
+            ? 'bg-zinc-900 border-zinc-900 text-white shadow-sm'
+            : ih.level === 'CRITICO'
+            ? 'bg-red-50/40 hover:bg-red-50/80 border-red-200/80 hover:border-red-300 text-zinc-900'
+            : ih.level === 'ATENCAO'
+            ? 'bg-amber-50/40 hover:bg-amber-50/80 border-amber-200/80 hover:border-amber-300 text-zinc-900'
+            : 'bg-emerald-50/35 hover:bg-emerald-50/75 border-emerald-200/80 hover:border-emerald-300 text-zinc-900';
+
+          return (
+            <button
+              type="button"
+              onClick={() => onOpenInvestmentHealth(item)}
+              className={`w-full rounded-xl px-3 py-2 border flex items-center justify-between gap-2 transition-all cursor-pointer group ${ihBtnTone}`}
+              title={`Saúde do Investimento (Este mês • ${ih.snapshot.month_label}): ${ih.level_label} (ROAS ${ih.roas_actual.toFixed(2).replace('.', ',')}x). Clique para abrir detalhes e sugestão de orçamento.`}
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <span className={`w-2 h-2 rounded-full shrink-0 ${ihDot}`} />
+                <span
+                  className={`text-[11px] font-bold truncate ${
+                    isInvestmentHealthOpen ? 'text-white' : 'text-zinc-800'
+                  }`}
+                >
+                  Saúde do Investimento
+                </span>
+              </span>
+
+              <span className="flex items-center gap-1.5 shrink-0">
+                <span
+                  className={`px-1.5 py-0.5 rounded-md text-[10px] font-extrabold border ${
+                    isInvestmentHealthOpen
+                      ? 'bg-white/15 text-brand-neon border-white/20'
+                      : ihPill
+                  }`}
+                >
+                  {ih.level_label} · {ih.roas_actual.toFixed(2).replace('.', ',')}x
+                </span>
+                {hasGapAlert && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-md text-[9px] font-extrabold border ${
+                      isInvestmentHealthOpen
+                        ? 'bg-amber-400/20 text-amber-200 border-amber-300/30'
+                        : 'bg-amber-100/90 text-amber-800 border-amber-200'
+                    }`}
+                    title={ih.gap_label}
+                  >
+                    GAP
+                  </span>
+                )}
+                <ChevronRight
+                  className={`w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5 ${
+                    isInvestmentHealthOpen ? 'text-brand-neon' : 'text-zinc-400'
+                  }`}
+                />
+              </span>
+            </button>
+          );
+        })()}
 
         {/* FAIXA DE PAGAMENTO & SALDO PRÉ-PAGO / CARTÃO */}
         {item.is_prepay_account ? (

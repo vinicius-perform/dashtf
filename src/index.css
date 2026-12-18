@@ -71,6 +71,35 @@
   animation: shimmer 1.5s infinite linear;
 }
 
+/* Slide-over suave para o Toggle Side Panel de Saúde do Investimento */
+@keyframes drawerSlideIn {
+  from {
+    transform: translateX(100%);
+    opacity: 0.7;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+@keyframes drawerBackdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.drawer-slide-in {
+  animation: drawerSlideIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.drawer-backdrop-in {
+  animation: drawerBackdropIn 0.2s ease-out forwards;
+}
+
 /* Global Tooltip & Popover Safety Rule (Future-Proof Padding & Text Wrapping) */
 .tooltip-container,
 [role="tooltip"] {

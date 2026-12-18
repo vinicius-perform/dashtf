@@ -27,6 +27,7 @@ interface ClientConfigModalProps {
   isOpen: boolean;
   account: MetaAccountCarteiraItem | null;
   focusField?: 'claude_url' | 'meta_cpl' | 'general';
+  lockedManagerName?: string | null;
   onClose: () => void;
   onSaved: (updated: ClientHealthConfig) => void;
 }
@@ -35,6 +36,7 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
   isOpen,
   account,
   focusField = 'general',
+  lockedManagerName = null,
   onClose,
   onSaved
 }) => {
@@ -114,7 +116,7 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
         display_name: displayName.trim() || undefined,
         bm_id: account.business_id,
         bm_name: bmName.trim() || account.business_name,
-        manager_name: managerName.trim() || null,
+        manager_name: lockedManagerName ? lockedManagerName : (managerName.trim() || null),
         payment_mode: paymentMode,
         alert_days_threshold: safeDays,
         meta_cpl: parseOptionalMoney(metaCpl),
@@ -210,29 +212,36 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
                 <User className="w-3 h-3 text-zinc-400" />
                 <span>Gestor de Tráfego</span>
               </label>
-              <div className="flex items-center gap-1">
-                {KNOWN_TRAFFIC_MANAGERS.map(mgr => (
-                  <button
-                    key={mgr}
-                    type="button"
-                    onClick={() => setManagerName(mgr)}
-                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition-colors cursor-pointer ${
-                      managerName.toLowerCase() === mgr.toLowerCase()
-                        ? 'bg-zinc-900 text-brand-neon border-zinc-900'
-                        : 'bg-zinc-50 text-zinc-600 border-zinc-200 hover:border-zinc-400 hover:text-zinc-900'
-                    }`}
-                  >
-                    {mgr}
-                  </button>
-                ))}
-              </div>
+              {!lockedManagerName && (
+                <div className="flex items-center gap-1">
+                  {KNOWN_TRAFFIC_MANAGERS.map(mgr => (
+                    <button
+                      key={mgr}
+                      type="button"
+                      onClick={() => setManagerName(mgr)}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition-colors cursor-pointer ${
+                        managerName.toLowerCase() === mgr.toLowerCase()
+                          ? 'bg-zinc-900 text-brand-neon border-zinc-900'
+                          : 'bg-zinc-50 text-zinc-600 border-zinc-200 hover:border-zinc-400 hover:text-zinc-900'
+                      }`}
+                    >
+                      {mgr}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
             <input
               type="text"
-              value={managerName}
-              onChange={e => setManagerName(e.target.value)}
+              value={lockedManagerName || managerName}
+              onChange={e => !lockedManagerName && setManagerName(e.target.value)}
+              disabled={Boolean(lockedManagerName)}
               placeholder="Ex: Vinicius, Jhonattan, Maisa ou Wilhian"
-              className="w-full bg-white border border-zinc-300 focus:border-zinc-900 rounded-xl px-3 py-2 text-xs text-zinc-900 placeholder-zinc-400 outline-none transition-colors"
+              className={`w-full border rounded-xl px-3 py-2 text-xs outline-none transition-colors ${
+                lockedManagerName
+                  ? 'bg-zinc-100 border-zinc-200 text-zinc-500 cursor-not-allowed'
+                  : 'bg-white border-zinc-300 focus:border-zinc-900 text-zinc-900 placeholder-zinc-400'
+              }`}
             />
           </div>
 

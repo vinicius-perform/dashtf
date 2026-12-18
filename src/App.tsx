@@ -34,10 +34,21 @@ import {
 } from './utils/timezone';
 import { clearCarteiraCache } from './services/carteiraEngine';
 import { getLocalAuthUser, clearLocalAuthUser } from './services/systemUsers';
+import {
+  resolveUserProfile,
+  UserProfilePreferences
+} from './services/userProfileService';
+import { resolveUserAccess } from './services/userManagementService';
 
 // Code-splitting: carrega telas secundárias sob demanda para abertura mais rápida da Torre de Controle
 const IntegrationsView = React.lazy(() =>
   import('./components/IntegrationsView').then(m => ({ default: m.IntegrationsView }))
+);
+const UsersView = React.lazy(() =>
+  import('./components/UsersView').then(m => ({ default: m.UsersView }))
+);
+const ProfileView = React.lazy(() =>
+  import('./components/ProfileView').then(m => ({ default: m.ProfileView }))
 );
 const LoginView = React.lazy(() =>
   import('./components/LoginView').then(m => ({ default: m.LoginView }))
@@ -135,7 +146,11 @@ export function App() {
   const [isAuthChecking, setIsAuthChecking] = useState<boolean>(initialBoot.isAuthChecking);
 
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
-  const [activeTab, setActiveTab] = useState<'gerenciador' | 'integracoes'>('gerenciador');
+  const [activeTab, setActiveTab] = useState<'gerenciador' | 'integracoes' | 'usuarios' | 'perfil'>('gerenciador');
+  const userAccess = useMemo(() => resolveUserAccess(session), [session]);
+  const [userProfile, setUserProfile] = useState<UserProfilePreferences>(() =>
+    resolveUserProfile(initialBoot.session)
+  );
   const [metaConfig, setMetaConfig] = useState<MetaConfig>(initialBoot.metaConfig);
   const [accounts, setAccounts] = useState<MetaAdAccount[]>([]);
   const [extraBms, setExtraBms] = useState<BmConnection[]>(() => getBmConnectionsSync());
@@ -283,9 +298,10 @@ export function App() {
     syncMultiBmRef.current = syncMultiBmAccounts;
   }, [syncMultiBmAccounts]);
 
-  // Varredura completa das 40+ BMs / 291 contas só roda na aba BMs & Clientes ou se a carteira estiver vazia
+  // Varredura completa das 40+ BMs / 291 contas só roda para admins na aba BMs & Clientes ou se a carteira estiver vazia
   useEffect(() => {
     if (isAuthChecking || !session?.user?.id || !isIntegrationLoaded) return;
+    if (!userAccess.isAdmin) return;
     if (oauthInProgressRef.current || new URLSearchParams(window.location.search).has('code')) {
       return;
     }
@@ -300,6 +316,7 @@ export function App() {
     isAuthChecking,
     session?.user?.id,
     isIntegrationLoaded,
+    userAccess.isAdmin,
     activeTab,
     isPortfolioLoaded,
     portfolioItems.length,
@@ -647,7 +664,17 @@ export function App() {
 
   const handleLogout = useCallback(async () => {
     clearLocalAuthUser();
+    try {
+      localStorage.removeItem('dashtf_selected_manager_v1');
+    } catch {}
+    clearCarteiraCache();
+    clearCachedMultiBm();
     await supabase.auth.signOut().catch(() => {});
+    setMetaConfig(getSavedMetaConfig());
+    setAccounts([]);
+    setAccountTokenMap({});
+    setIsIntegrationLoaded(false);
+    setActiveTab('gerenciador');
     setSession(null);
   }, []);
 
@@ -655,14 +682,40 @@ export function App() {
     setIsSidebarCollapsed(prev => !prev);
   }, []);
 
-  const handleTabChange = useCallback((tab: string) => {
-    if (tab === 'gerenciador' || tab === 'integracoes') {
-      setActiveTab(tab);
+  useEffect(() => {
+    setUserProfile(resolveUserProfile(session));
+  }, [session?.user?.id, session?.user?.email, session?.user?.user_metadata, session?.user?.app_metadata]);
+
+  // Guarda de permissão: gestores só podem acessar Torre de Controle e Perfil
+  useEffect(() => {
+    if (session && !userAccess.isAdmin && (activeTab === 'integracoes' || activeTab === 'usuarios')) {
+      setActiveTab('gerenciador');
     }
-  }, []);
+  }, [session, userAccess.isAdmin, activeTab]);
+
+  const handleTabChange = useCallback(
+    (tab: string) => {
+      if (!userAccess.isAdmin && (tab === 'integracoes' || tab === 'usuarios')) {
+        setActiveTab('gerenciador');
+        return;
+      }
+      if (tab === 'gerenciador' || tab === 'integracoes' || tab === 'usuarios' || tab === 'perfil') {
+        setActiveTab(tab);
+      }
+    },
+    [userAccess.isAdmin]
+  );
 
   const handlePrefetchIntegrations = useCallback(() => {
     import('./components/IntegrationsView').catch(() => {});
+  }, []);
+
+  const handlePrefetchUsers = useCallback(() => {
+    import('./components/UsersView').catch(() => {});
+  }, []);
+
+  const handlePrefetchProfile = useCallback(() => {
+    import('./components/ProfileView').catch(() => {});
   }, []);
 
   const handleMultiBmSynced = useCallback(
@@ -741,10 +794,13 @@ export function App() {
       <Sidebar
         activeTab={activeTab}
         setActiveTab={handleTabChange}
+        isAdmin={userAccess.isAdmin}
         onLogout={handleLogout}
         isCollapsed={isSidebarCollapsed}
         onToggleCollapse={handleToggleSidebarCollapse}
         onPrefetchIntegrations={handlePrefetchIntegrations}
+        onPrefetchUsers={handlePrefetchUsers}
+        onPrefetchProfile={handlePrefetchProfile}
       />
 
       <div className="flex-1 flex flex-col min-w-0 overflow-y-auto bg-white">
@@ -764,7 +820,10 @@ export function App() {
           onOpenDebug={() => {}}
           lastUpdatedTime={lastUpdatedTime}
           session={session}
-          onNavigateIntegrations={() => setActiveTab('integracoes')}
+          isAdmin={userAccess.isAdmin}
+          userProfile={userProfile}
+          onNavigateIntegrations={userAccess.isAdmin ? () => setActiveTab('integracoes') : undefined}
+          onNavigateProfile={() => setActiveTab('perfil')}
         />
 
         <main className="flex-1 pb-12">
@@ -776,13 +835,15 @@ export function App() {
               extraBms={extraBms}
               accountTokenMap={accountTokenMap}
               refreshNonce={carteiraRefreshNonce}
+              isManagerRestricted={!userAccess.isAdmin}
+              lockedManagerName={userAccess.isAdmin ? null : userAccess.assignedManagerName}
               onSyncStateChange={handleCarteiraSyncStateChange}
               onSyncComplete={handleCarteiraSyncComplete}
-              onNavigateTab={handleTabChange}
+              onNavigateTab={userAccess.isAdmin ? handleTabChange : undefined}
             />
           )}
 
-          {activeTab === 'integracoes' && (
+          {activeTab === 'integracoes' && userAccess.isAdmin && (
             <Suspense
               fallback={
                 <div className="py-24 flex flex-col items-center justify-center gap-3 text-zinc-500">
@@ -805,6 +866,37 @@ export function App() {
                 onPortfolioUpdated={loadPortfolio}
                 oauthNotice={oauthNotice}
                 onClearOAuthNotice={() => setOauthNotice(null)}
+              />
+            </Suspense>
+          )}
+
+          {activeTab === 'usuarios' && userAccess.isAdmin && (
+            <Suspense
+              fallback={
+                <div className="py-24 flex flex-col items-center justify-center gap-3 text-zinc-500">
+                  <Loader2 className="w-7 h-7 text-zinc-900 animate-spin" />
+                  <span className="text-xs font-semibold">Carregando Usuários...</span>
+                </div>
+              }
+            >
+              <UsersView currentUserId={session?.user?.id} />
+            </Suspense>
+          )}
+
+          {activeTab === 'perfil' && (
+            <Suspense
+              fallback={
+                <div className="py-24 flex flex-col items-center justify-center gap-3 text-zinc-500">
+                  <Loader2 className="w-7 h-7 text-zinc-900 animate-spin" />
+                  <span className="text-xs font-semibold">Carregando Perfil...</span>
+                </div>
+              }
+            >
+              <ProfileView
+                session={session}
+                metaConfig={metaConfig}
+                profile={userProfile}
+                onProfileUpdated={setUserProfile}
               />
             </Suspense>
           )}

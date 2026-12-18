@@ -29,6 +29,21 @@ const SUPABASE_ANON_KEY =
   process.env.VITE_SUPABASE_ANON_KEY ||
   'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImFjenNvdXlwcWdqbHJxZG1ydHdxIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODcxMDQ0MzUsImV4cCI6MjEwMjY4MDQzNX0.3SCk-WeS9T5sTPP8R9McTXq5WY43cigcUC9H5kEAf7c';
 
+const PT_SHORT_MONTHS = [
+  'Jan',
+  'Fev',
+  'Mar',
+  'Abr',
+  'Mai',
+  'Jun',
+  'Jul',
+  'Ago',
+  'Set',
+  'Out',
+  'Nov',
+  'Dez'
+];
+
 const PT_MONTHS = [
   'janeiro',
   'fevereiro',
@@ -231,6 +246,23 @@ async function goalsRestFetchPaginated(goalsAuth, path) {
   return all;
 }
 
+async function goalsRpcPost(goalsAuth, rpcName, payload) {
+  const res = await fetch(`${goalsAuth.restBase}/rpc/${rpcName}`, {
+    method: 'POST',
+    headers: {
+      apikey: goalsAuth.apikey,
+      Authorization: goalsAuth.authorization,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    const errTxt = await res.text();
+    throw new Error(`Goals RPC ${rpcName} retornou ${res.status}: ${errTxt.slice(0, 200)}`);
+  }
+  return res.json();
+}
+
 async function loginToGoals(page) {
   console.log('🔐 Acessando Goals para autenticação...');
   await page.goto(`${GOALS_BASE}/login`, { waitUntil: 'domcontentloaded', timeout: 45000 });
@@ -393,6 +425,9 @@ async function main() {
   // Map<pKey, { project_name: string, dailyLeads: Map<YYYY-MM-DD, number>, totalLeads: number }>
   const leadsByProjectKey = new Map();
   let leadsFetchSucceeded = false;
+  // Map<pKey, GoalsInvestmentSnapshotPayload>
+  const investmentHealthByProjectKey = new Map();
+  let investmentHealthFetchSucceeded = false;
 
   const browser = await chromium.launch({ headless: true });
   const context = await browser.newContext({
@@ -585,6 +620,147 @@ async function main() {
         console.log(
           `🎯 Leads do Funil SDR coletados: ${leadsByProjectKey.size} projetos comerciais (${dailyMetricRows.length} lançamentos diários entre ${leadsSinceIso} e ${todayIso}).`
         );
+
+        // 2C. Coleta Saúde do Investimento (Este mês / MTD) para todos os projetos comerciais via RPCs oficiais do Goals
+        try {
+          const monthKey = `${curYear}-${String(curMonth).padStart(2, '0')}`;
+          const monthStartIso = `${monthKey}-01`;
+          const monthLabel = `${PT_SHORT_MONTHS[curMonth - 1] || String(curMonth).padStart(2, '0')}/${curYear}`;
+          const daysInMonth = new Date(curYear, curMonth, 0).getDate();
+          const okrRows = await goalsRestFetchPaginated(
+            goalsSbAuth,
+            `okrs?select=project_id,somente_trafego&month=eq.${monthKey}`
+          );
+          const trafficOnlyIds = new Set(
+            okrRows.filter(r => r?.somente_trafego === true && r?.project_id).map(r => String(r.project_id))
+          );
+
+          const syncNowIso = new Date().toISOString();
+          const activeList = goalsProjects.filter(p => p?.id && p?.name && !trafficOnlyIds.has(String(p.id)));
+          const batchSize = 6;
+
+          for (let i = 0; i < activeList.length; i += batchSize) {
+            const slice = activeList.slice(i, i + batchSize);
+            await Promise.all(
+              slice.map(async proj => {
+                try {
+                  const pid = String(proj.id);
+                  const pName = String(proj.name).trim();
+                  const [mRes, gRes, rRes] = await Promise.all([
+                    goalsRpcPost(goalsSbAuth, 'get_dashboard_metrics', {
+                      p_start_date: monthStartIso,
+                      p_end_date: todayIso,
+                      p_project_ids: [pid],
+                      p_seller_ids: null,
+                      p_account_manager_ids: null,
+                      p_project_types: null
+                    }),
+                    goalsRpcPost(goalsSbAuth, 'metas_dos_cards_do_dashboard', {
+                      p_mes: monthKey,
+                      p_project_ids: [pid],
+                      p_account_manager_ids: null,
+                      p_seller_id: null
+                    }),
+                    goalsRpcPost(goalsSbAuth, 'recebiveis_de_consultas', {
+                      p_mes: monthKey,
+                      p_project_ids: [pid],
+                      p_seller_ids: null
+                    })
+                  ]);
+
+                  const m = Array.isArray(mRes) ? mRes[0] || {} : mRes || {};
+                  const g = Array.isArray(gRes) ? gRes[0] || {} : gRes || {};
+                  const r = Array.isArray(rRes) ? rRes[0] || {} : rRes || {};
+
+                  const invActual = Number(m.total_investment) || 0;
+                  const invMeta = Number(g.investment_goal) || 0;
+                  const consRev = Number(r.recebido ?? m.total_consultation_revenue) || 0;
+                  const procRev = Number(m.total_procedure_revenue) || 0;
+                  const totRev = parseFloat((consRev + procRev).toFixed(2));
+                  const consMeta = Number(g.consultation_revenue_goal) || 0;
+                  const consQtyActual = Number(m.total_consultation_sales) || 0;
+                  const consQtyMeta = Number(g.consultation_sales_goal) || 0;
+                  const procQtyActual = Number(m.total_procedure_sales) || 0;
+                  const procQtyMeta = Number(g.procedure_sales_goal) || 0;
+                  const recCurrent = Number(r.a_receber) || 0;
+                  const recNext = Number(r.a_receber_proximo) || 0;
+                  const totalSold = Number(r.total_vendido) || parseFloat((consRev + recCurrent + recNext).toFixed(2));
+                  const daysWithData = Number(m.days_with_data) || 0;
+
+                  const hasCommercial =
+                    consMeta > 0 ||
+                    consQtyMeta > 0 ||
+                    procQtyMeta > 0 ||
+                    totRev > 0 ||
+                    totalSold > 0;
+                  if (!hasCommercial) return;
+
+                  // Paridade 100% com a fórmula de projeção do Goals (`30 / days_with_data`)
+                  const projFactor = daysWithData > 0 ? 30 / daysWithData : 0;
+                  const invProjected = parseFloat((invActual * projFactor).toFixed(2));
+                  const consProjected = parseFloat((consRev * projFactor).toFixed(2));
+                  const expectedToDate =
+                    invMeta > 0
+                      ? parseFloat(((invMeta / daysInMonth) * Math.max(0, curDay - 1)).toFixed(2))
+                      : 0;
+                  const roasActual =
+                    invActual > 0 && totRev > 0 ? parseFloat((totRev / invActual).toFixed(2)) : 0;
+
+                  investmentHealthByProjectKey.set(normalizeKey(pName), {
+                    project_name: pName,
+                    month_key: monthKey,
+                    month_label: monthLabel,
+                    investment_actual: parseFloat(invActual.toFixed(2)),
+                    investment_meta: parseFloat(invMeta.toFixed(2)),
+                    investment_projected: invProjected,
+                    investment_expected_to_date: expectedToDate,
+                    consultas_revenue: parseFloat(consRev.toFixed(2)),
+                    consultas_meta: parseFloat(consMeta.toFixed(2)),
+                    consultas_projected: consProjected,
+                    consultas_receivable_current: parseFloat(recCurrent.toFixed(2)),
+                    consultas_receivable_next: parseFloat(recNext.toFixed(2)),
+                    consultas_total_sold: parseFloat(totalSold.toFixed(2)),
+                    total_revenue: totRev,
+                    roas_actual: roasActual,
+                    roas_projected: roasActual,
+                    cac_consulta_real:
+                      consQtyActual > 0 && invActual > 0
+                        ? parseFloat((invActual / consQtyActual).toFixed(2))
+                        : null,
+                    cac_consulta_okr:
+                      consQtyMeta > 0 && invMeta > 0
+                        ? parseFloat((invMeta / consQtyMeta).toFixed(2))
+                        : null,
+                    cac_procedimento_real:
+                      procQtyActual > 0 && invActual > 0
+                        ? parseFloat((invActual / procQtyActual).toFixed(2))
+                        : null,
+                    cac_procedimento_okr:
+                      procQtyMeta > 0 && invMeta > 0
+                        ? parseFloat((invMeta / procQtyMeta).toFixed(2))
+                        : null,
+                    consultas_qty_actual: consQtyActual,
+                    consultas_qty_meta: consQtyMeta,
+                    procedimentos_qty_actual: procQtyActual,
+                    procedimentos_qty_meta: procQtyMeta,
+                    mtd_leads_goals: Number(m.total_leads) || null,
+                    synced_at: syncNowIso
+                  });
+                } catch {}
+              })
+            );
+          }
+
+          investmentHealthFetchSucceeded = investmentHealthByProjectKey.size > 0;
+          console.log(
+            `💹 Saúde do Investimento (MTD ${monthKey}) coletada via RPCs do Goals: ${investmentHealthByProjectKey.size} projetos comerciais.`
+          );
+        } catch (invErr) {
+          console.warn(
+            '⚠️ Aviso ao coletar Saúde do Investimento via RPCs do Goals:',
+            invErr?.message || invErr
+          );
+        }
       } else {
         console.warn('⚠️ Não foi possível capturar credenciais da sessão do Goals para Leads; mantendo leads existentes.');
       }
@@ -713,11 +889,16 @@ async function main() {
   let noSale7Plus = 0;
   let noSale14Plus = 0;
   let leadsAccountsMatched = 0;
+  let investmentHealthSavedCount = 0;
+  let investmentHealthColumnMissing = false;
   const dailyRowsMap = new Map();
 
   for (const row of settingsRows) {
     const salesMatch = findMapMatch(row, consolidatedByKey);
     const leadsMatch = leadsFetchSucceeded ? findMapMatch(row, leadsByProjectKey) : null;
+    const invHealthMatch = investmentHealthFetchSucceeded
+      ? findMapMatch(row, investmentHealthByProjectKey)
+      : null;
 
     if (!salesMatch) {
       // Conta não aparece na aba Vendas do Dia -> garante que não fique com resquício de /dashboard
@@ -775,6 +956,34 @@ async function main() {
         }
       } else {
         console.warn(`⚠️ Falha ao atualizar ${row.account_id} (${row.display_name}):`, patchRes.data);
+      }
+    }
+
+    // Persiste Saúde do Investimento (MTD) na coluna `investment_health` (JSONB) se disponível no Supabase
+    if (investmentHealthFetchSucceeded && !investmentHealthColumnMissing) {
+      const payloadInv = invHealthMatch
+        ? { account_id: row.account_id, ...invHealthMatch }
+        : null;
+      const invRes = await sbFetch(
+        `/rest/v1/account_settings?account_id=eq.${encodeURIComponent(row.account_id)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ investment_health: payloadInv })
+        }
+      );
+      if (invRes.ok) {
+        if (payloadInv) investmentHealthSavedCount++;
+      } else {
+        const errTxt = JSON.stringify(invRes.data || '');
+        if (
+          errTxt.includes('investment_health') &&
+          (errTxt.includes('PGRST204') || errTxt.includes('42703') || errTxt.includes('column'))
+        ) {
+          investmentHealthColumnMissing = true;
+          console.warn(
+            '⚠️ Coluna `investment_health` (JSONB) ainda não existe em account_settings; crie via ALTER TABLE para persistir em nuvem.'
+          );
+        }
       }
     }
 
@@ -858,6 +1067,9 @@ async function main() {
         non_vendas_do_dia_cleared: clearedCount,
         leads_projects_found: leadsByProjectKey.size,
         leads_accounts_matched: leadsAccountsMatched,
+        investment_health_projects_found: investmentHealthByProjectKey.size,
+        investment_health_accounts_saved: investmentHealthSavedCount,
+        investment_health_column_missing: investmentHealthColumnMissing,
         daily_rows_saved: dailySavedCount,
         daily_table_missing: dailyTableMissing,
         leads_column_missing: leadsColumnMissing,

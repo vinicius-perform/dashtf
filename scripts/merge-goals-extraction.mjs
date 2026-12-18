@@ -10,6 +10,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+// Overrides manuais confirmados quando o Goals ainda aponta para uma conta antiga/trocada
+const PROJECT_ACCOUNT_OVERRIDES = {
+  'dra. elaine vitvita': {
+    account_id: '890828320283297',
+    ad_account_name: 'CA02 - VITVITA - FAZENDO ACONTECER',
+    bm_name: 'Clinica Vivita'
+  }
+};
+
 function normalizeKey(str) {
   return String(str || '')
     .normalize('NFD')
@@ -175,7 +184,19 @@ function main() {
     }
 
     const pKey = normalizeKey(clientName);
-    let cards = metaCardsByProject.get(pKey) || [];
+    const manualOverride = PROJECT_ACCOUNT_OVERRIDES[pKey];
+    let cards = manualOverride
+      ? [
+          {
+            account_id: manualOverride.account_id,
+            project_name: clientName,
+            ad_account_name: manualOverride.ad_account_name,
+            bm_name: manualOverride.bm_name,
+            status_hint: '',
+            is_closed: false
+          }
+        ]
+      : metaCardsByProject.get(pKey) || [];
 
     // Fallback leve se houver pequena diferença de pontuação/hífen (ex.: "Dr. Molino - Abdominoplastia")
     if (cards.length === 0) {

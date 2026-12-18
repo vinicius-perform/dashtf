@@ -1,5 +1,9 @@
 import { supabase } from '../lib/supabase';
-import { ClientHealthConfig, PaymentModeOverride } from '../types/meta';
+import {
+  ClientHealthConfig,
+  GoalsInvestmentSnapshot,
+  PaymentModeOverride
+} from '../types/meta';
 import { normalizeAccountId } from './metaCore';
 import {
   clearPrepayOverride,
@@ -60,7 +64,8 @@ export function createDefaultClientConfig(accountId: string): ClientHealthConfig
     last_sale_date: null,
     days_without_sale: null,
     monthly_consultas: null,
-    sales_synced_at: null
+    sales_synced_at: null,
+    investment_health: null
   };
 }
 
@@ -137,6 +142,12 @@ function sanitizeIsoDate(value?: string | null): string | null {
   return match ? match[1] : null;
 }
 
+function sanitizeInvestmentSnapshot(value?: any): GoalsInvestmentSnapshot | null {
+  if (!value || typeof value !== 'object') return null;
+  if (!value.month_key || typeof value.investment_actual !== 'number') return null;
+  return value as GoalsInvestmentSnapshot;
+}
+
 /**
  * Lê todas as configurações de clientes do cache local combinadas com overrides legados.
  */
@@ -163,7 +174,8 @@ export function getClientConfigsCacheSync(): Record<string, ClientHealthConfig> 
       last_sale_date: sanitizeIsoDate(cfg?.last_sale_date),
       days_without_sale: sanitizeNonNegativeInt(cfg?.days_without_sale),
       monthly_consultas: sanitizeNonNegativeInt(cfg?.monthly_consultas),
-      sales_synced_at: cfg?.sales_synced_at || null
+      sales_synced_at: cfg?.sales_synced_at || null,
+      investment_health: sanitizeInvestmentSnapshot(cfg?.investment_health)
     };
   });
 
@@ -223,11 +235,29 @@ export async function fetchAllClientConfigs(
     const merged = getClientConfigsCacheSync();
 
     try {
-      const { data, error } = await supabase
+      let queryRes = await supabase
         .from('account_settings')
         .select(
-          'account_id, display_name, bm_id, bm_name, manager_name, goals_project_name, goals_synced_at, payment_mode, meta_cpl, meta_cps, alert_days_threshold, claude_project_url, last_sale_date, days_without_sale, monthly_consultas, sales_synced_at, updated_at'
+          'account_id, display_name, bm_id, bm_name, manager_name, goals_project_name, goals_synced_at, payment_mode, meta_cpl, meta_cps, alert_days_threshold, claude_project_url, last_sale_date, days_without_sale, monthly_consultas, sales_synced_at, investment_health, updated_at'
         );
+
+      // Se a coluna `investment_health` ainda não foi criada no Supabase, consulta as colunas base normalmente
+      if (queryRes.error) {
+        const msg = `${queryRes.error.code || ''} ${queryRes.error.message || ''}`;
+        if (
+          msg.includes('investment_health') ||
+          msg.includes('42703') ||
+          msg.includes('PGRST204')
+        ) {
+          queryRes = await supabase
+            .from('account_settings')
+            .select(
+              'account_id, display_name, bm_id, bm_name, manager_name, goals_project_name, goals_synced_at, payment_mode, meta_cpl, meta_cps, alert_days_threshold, claude_project_url, last_sale_date, days_without_sale, monthly_consultas, sales_synced_at, updated_at'
+            );
+        }
+      }
+
+      const { data, error } = queryRes;
 
       if (!error && Array.isArray(data)) {
         data.forEach((row: any) => {
@@ -270,6 +300,10 @@ export async function fetchAllClientConfigs(
                 : base.monthly_consultas ?? null,
             sales_synced_at:
               row.sales_synced_at !== undefined ? row.sales_synced_at || null : base.sales_synced_at ?? null,
+            investment_health:
+              row.investment_health !== undefined
+                ? sanitizeInvestmentSnapshot(row.investment_health)
+                : base.investment_health ?? null,
             updated_at: row.updated_at || base.updated_at
           };
         });

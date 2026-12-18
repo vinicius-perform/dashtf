@@ -1,5 +1,6 @@
 import { supabase } from '../lib/supabase';
 import { ADMIN_META_TOKEN } from './metaCore';
+import { fetchWorkspaceMetaIntegration } from './userManagementService';
 
 export interface MetaIntegrationRecord {
   meta_access_token: string;
@@ -148,6 +149,14 @@ export async function fetchUserMetaIntegration(
     }
   } catch (err: any) {
     console.error('❌ [SUPABASE CLOUD SYNC] Exceção/Timeout ao buscar integração Meta:', err?.message || err);
+  }
+
+  // Se o usuário (ex.: gestor cadastrado) não tem token próprio em user_integrations,
+  // herda automaticamente o token Meta OAuth ativo da agência via Edge Function segura.
+  const workspaceRecord = await fetchWorkspaceMetaIntegration();
+  if (workspaceRecord?.meta_access_token) {
+    writeLocalIntegration(userId, workspaceRecord);
+    return workspaceRecord;
   }
 
   if (localRecord?.meta_access_token) {

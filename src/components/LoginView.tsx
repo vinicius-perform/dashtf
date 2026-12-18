@@ -43,9 +43,9 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
         return;
       }
 
-      // 2. Try standard sign-in with Supabase
+      // 2. Standard sign-in with Supabase Auth (apenas usuários cadastrados pelo supervisor)
       const { data: signInData, error: signInError } = await supabase.auth.signInWithPassword({
-        email: email.trim(),
+        email: email.trim().toLowerCase(),
         password
       });
 
@@ -55,40 +55,17 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
         return;
       }
 
-      // 3. Intercept "Invalid login credentials" or user not found to auto-signup behind scenes
-      if (signInError && (
-        signInError.message.toLowerCase().includes('invalid login credentials') ||
-        signInError.message.toLowerCase().includes('user not found') ||
-        signInError.status === 400
-      )) {
-        console.log('🚀 User not found on signIn, executing auto-signUp behind scenes...');
-        const { data: signUpData, error: signUpError } = await supabase.auth.signUp({
-          email: email.trim(),
-          password
-        });
-
-        if (signUpError) {
-          throw signUpError;
-        }
-
-        // If signup returned session or user created
-        if (signUpData.session || signUpData.user) {
-          console.log('✅ Auto-signup & login successful for:', signUpData.user?.email);
-          
-          if (!signUpData.session) {
-            const { error: secondSignInErr } = await supabase.auth.signInWithPassword({
-              email: email.trim(),
-              password
-            });
-            if (secondSignInErr) throw secondSignInErr;
-          }
-          
-          onLoginSuccess();
-          return;
-        }
-      }
-
       if (signInError) {
+        const lower = (signInError.message || '').toLowerCase();
+        if (lower.includes('banned')) {
+          throw new Error('Seu acesso está desativado no momento. Fale com o supervisor.');
+        }
+        if (lower.includes('invalid login credentials') || lower.includes('user not found')) {
+          throw new Error('E-mail ou senha incorretos. Verifique seus dados ou fale com o supervisor.');
+        }
+        if (lower.includes('email not confirmed')) {
+          throw new Error('Seu e-mail ainda aguarda confirmação. Fale com o supervisor.');
+        }
         throw signInError;
       }
     } catch (err: any) {

@@ -7,6 +7,175 @@ export interface MetaFundingSourceDetails {
 export type DetectedPaymentMethod = 'PREPAY' | 'POSTPAY' | 'UNKNOWN';
 export type PaymentModeOverride = 'auto' | 'prepay' | 'postpay';
 export type HealthLevel = 'CRITICO' | 'ATENCAO' | 'SAUDAVEL';
+export type InvestmentHealthLevel = 'CRITICO' | 'ATENCAO' | 'SAUDAVEL' | 'OTIMO';
+export type InvestmentGapLevel = 'CARENCIA' | 'NORMAL' | 'ATENCAO' | 'ALERTA' | 'SEM_META';
+
+export interface GoalsInvestmentSnapshot {
+  account_id: string;
+  project_name: string;
+  month_key: string; // YYYY-MM (sempre mês atual / MTD)
+  month_label: string; // ex.: "Dez/2026"
+  investment_actual: number; // Investimento no mês (Goals)
+  investment_meta: number; // Meta mensal de investimento
+  investment_projected: number; // Projeção mensal de investimento
+  investment_expected_to_date: number; // "Deveria ter investido"
+  consultas_revenue: number; // Fat. Consultas recebido no mês
+  consultas_meta: number; // Meta mensal de Fat. Consultas
+  consultas_projected: number; // Projeção mensal de Fat. Consultas
+  consultas_receivable_current: number; // A Receber neste período
+  consultas_receivable_next: number; // A receber (próx. período)
+  consultas_total_sold: number; // Total Vendido (recebido + a receber)
+  total_revenue?: number | null; // Faturamento Total (Consultas + Procedimentos)
+  roas_actual: number; // ROAS Atual (Goals)
+  roas_projected: number; // ROAS Projetado (Goals)
+  cac_consulta_real?: number | null;
+  cac_consulta_okr?: number | null;
+  cac_procedimento_real?: number | null;
+  cac_procedimento_okr?: number | null;
+  consultas_qty_actual?: number | null;
+  consultas_qty_meta?: number | null;
+  procedimentos_qty_actual?: number | null;
+  procedimentos_qty_meta?: number | null;
+  mtd_leads_goals?: number | null;
+  synced_at: string;
+  is_pilot?: boolean;
+}
+
+export interface AccountMtdMetaSnapshot {
+  account_id: string;
+  month_key: string; // YYYY-MM
+  spend: number;
+  conversion_spend: number;
+  profile_traffic_spend: number;
+  leads: number;
+  cpl: number | null;
+  followers_gained: number;
+  cps: number | null;
+  avg_daily_spend_7d: number;
+  updated_at: string;
+}
+
+export interface BudgetAdjustmentTarget {
+  target_roas: number;
+  label: string;
+  max_monthly_spend: number;
+  monthly_reduction_brl: number;
+  monthly_reduction_pct: number;
+  remaining_budget_for_month: number;
+  recommended_daily_remaining: number;
+  sustainable_daily_budget: number;
+  daily_reduction_vs_current: number;
+  daily_reduction_pct_vs_current: number;
+  extra_revenue_needed_if_keep_spend: number;
+  achievable_this_month_by_cut_only: boolean;
+}
+
+export type SimulationPresetId =
+  | 'cut_20'
+  | 'cut_30'
+  | 'seek_7x'
+  | 'seek_9x'
+  | 'seek_12x'
+  | 'fit_budget'
+  | 'custom';
+
+export interface SimulationPlanStep {
+  priority: number;
+  area: 'TRAFEGO' | 'COMERCIAL' | 'CAIXA';
+  title: string;
+  detail: string;
+  metric_badge: string;
+  tone: 'critical' | 'warning' | 'positive' | 'neutral';
+}
+
+export interface SimulationActionPlan {
+  preset_id: SimulationPresetId;
+  label: string;
+  cut_pct: number;
+  target_roas: number;
+  base_daily_spend: number;
+  new_daily_spend: number;
+  daily_savings: number;
+  monthly_savings: number;
+  projected_monthly_spend: number;
+  projected_roas_this_month: number;
+  projected_roas_full_month: number;
+  // Comercial (Consultas/dia e Faturamento)
+  consultas_sold_mtd: number;
+  current_consultas_per_day: number;
+  procedimentos_sold_mtd: number;
+  avg_consulta_ticket: number;
+  avg_total_revenue_per_consulta: number;
+  consultas_per_day_for_consultas_meta: number;
+  consultas_per_day_for_consultas_meta_with_receivable: number;
+  consultas_remaining_for_target_roas: number;
+  consultas_per_day_for_target_roas: number;
+  extra_revenue_needed_for_target_roas: number;
+  steps: SimulationPlanStep[];
+}
+
+export interface InvestmentHealthAssessment {
+  snapshot: GoalsInvestmentSnapshot;
+  level: InvestmentHealthLevel;
+  level_label: string;
+  // Critério 1: ROAS (definidor)
+  roas_actual: number;
+  roas_projected: number;
+  estimated_total_revenue_mtd: number;
+  estimated_total_revenue_projected: number;
+  conversion_only_roas: number | null;
+  // Critério 2: CPL Real vs Meta (MTD, peso leve)
+  mtd_spend: number;
+  mtd_conversion_spend: number;
+  mtd_profile_spend: number;
+  mtd_profile_share_pct: number;
+  mtd_leads: number;
+  mtd_cpl: number | null;
+  meta_cpl: number | null;
+  cpl_delta_pct: number | null;
+  cpl_status: 'DENTRO' | 'ACIMA' | 'ALTO' | 'SEM_META';
+  mtd_followers: number;
+  mtd_cps: number | null;
+  cross_diagnosis_title: string;
+  cross_diagnosis_detail: string;
+  // Critério 3: GAP Investimento vs Fat. Consultas (fator de atenção, sem peso)
+  investment_pct_achieved: number;
+  investment_pct_projected: number;
+  consultas_pct_achieved: number;
+  consultas_pct_projected: number;
+  consultas_total_sold_pct: number;
+  consultas_with_current_receivable: number;
+  consultas_with_current_receivable_pct: number;
+  gap_pp: number; // (% Fat. Consultas) - (% Investimento)
+  gap_level: InvestmentGapLevel;
+  gap_label: string;
+  expected_consultas_at_spend: number;
+  gap_brl_vs_pacing: number;
+  nominal_gap_brl: number;
+  planned_monthly_gap_brl: number;
+  // Orçamento & Sugestão de Redução / Escala
+  days_in_month: number;
+  days_elapsed: number;
+  days_remaining: number;
+  current_daily_pace: number; // Ritmo atual (7d ou média MTD)
+  monthly_avg_daily_pace: number;
+  profile_daily_spend: number;
+  conversion_daily_spend: number;
+  target_7x: BudgetAdjustmentTarget;
+  target_9x: BudgetAdjustmentTarget;
+  target_12x: BudgetAdjustmentTarget;
+  budget_cap_overrun_brl: number; // > 0 quando projeção mensal ultrapassa a Meta de Investimento
+  budget_cap_daily_remaining: number; // Quanto gastar/dia nos dias restantes para fechar exatamente na Meta de Verba
+  scale_headroom_monthly_at_9x: number; // > 0 quando ROAS >= 9x
+  scale_headroom_daily_at_9x: number;
+  action_steps: Array<{
+    priority: number;
+    title: string;
+    detail: string;
+    impact_tag?: string;
+    tone: 'critical' | 'warning' | 'positive' | 'neutral';
+  }>;
+}
 
 export interface HealthAlertReason {
   code:
@@ -44,6 +213,7 @@ export interface ClientHealthConfig {
   days_without_sale?: number | null; // Dias completos sem venda (null = projeto só tráfego / não monitorado no Goals)
   monthly_consultas?: number | null; // Total de consultas vendidas no mês atual no Goals
   sales_synced_at?: string | null; // Última vistoria de vendas (00:01 / 12:59)
+  investment_health?: GoalsInvestmentSnapshot | null; // Snapshot MTD de Saúde do Investimento vindo do Goals
   updated_at?: string;
 }
 
@@ -170,6 +340,7 @@ export interface MetaAccountCarteiraItem {
   health_level?: HealthLevel;
   health_score?: number;
   health_reasons?: HealthAlertReason[];
+  investment_health?: InvestmentHealthAssessment | null;
   sync_error?: string | null;
 }
 

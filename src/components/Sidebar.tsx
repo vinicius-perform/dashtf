@@ -3,25 +3,33 @@ import { Logo } from './Logo';
 import {
   Activity,
   Building2,
+  Users,
+  UserCircle,
   LogOut
 } from 'lucide-react';
 
 interface SidebarProps {
   activeTab: string;
   setActiveTab: (tab: string) => void;
+  isAdmin?: boolean;
   onLogout?: () => void;
   isCollapsed?: boolean;
   onToggleCollapse?: () => void;
   onPrefetchIntegrations?: () => void;
+  onPrefetchUsers?: () => void;
+  onPrefetchProfile?: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = React.memo(({
   activeTab,
   setActiveTab,
+  isAdmin = true,
   onLogout,
   isCollapsed = false,
   onToggleCollapse,
-  onPrefetchIntegrations
+  onPrefetchIntegrations,
+  onPrefetchUsers,
+  onPrefetchProfile
 }) => {
   return (
     <aside
@@ -48,7 +56,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
         </button>
       </div>
 
-      {/* Menu Navigation (2 Abas Essenciais) */}
+      {/* Menu Navigation */}
       <div className="flex-1 overflow-y-auto px-3 py-4">
         {!isCollapsed && (
           <div className="px-3 mb-2 text-[10px] font-bold text-brand-textMuted uppercase tracking-wider">
@@ -74,23 +82,65 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             {!isCollapsed && <span>Torre de Controle</span>}
           </button>
 
-          {/* BMs & Clientes */}
+          {/* BMs & Clientes (somente Supervisor / Admin) */}
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('integracoes')}
+              onMouseEnter={onPrefetchIntegrations}
+              onFocus={onPrefetchIntegrations}
+              title={isCollapsed ? 'BMs & Clientes' : undefined}
+              className={`w-full flex items-center ${
+                isCollapsed ? 'justify-center p-3' : 'gap-3 px-3 py-2.5'
+              } rounded-lg text-sm font-semibold transition-all cursor-pointer ${
+                activeTab === 'integracoes'
+                  ? 'bg-brand-neon text-black font-bold shadow-md shadow-brand-neon/20'
+                  : 'text-zinc-300 hover:bg-zinc-800/60 hover:text-white'
+              }`}
+            >
+              <Building2 className="w-4 h-4 shrink-0" />
+              {!isCollapsed && <span>BMs & Clientes</span>}
+            </button>
+          )}
+
+          {/* Usuários (somente Supervisor / Admin) */}
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('usuarios')}
+              onMouseEnter={onPrefetchUsers}
+              onFocus={onPrefetchUsers}
+              title={isCollapsed ? 'Usuários' : undefined}
+              className={`w-full flex items-center ${
+                isCollapsed ? 'justify-center p-3' : 'gap-3 px-3 py-2.5'
+              } rounded-lg text-sm font-semibold transition-all cursor-pointer ${
+                activeTab === 'usuarios'
+                  ? 'bg-brand-neon text-black font-bold shadow-md shadow-brand-neon/20'
+                  : 'text-zinc-300 hover:bg-zinc-800/60 hover:text-white'
+              }`}
+            >
+              <Users className="w-4 h-4 shrink-0" />
+              {!isCollapsed && <span>Usuários</span>}
+            </button>
+          )}
+
+          {/* Perfil */}
           <button
             type="button"
-            onClick={() => setActiveTab('integracoes')}
-            onMouseEnter={onPrefetchIntegrations}
-            onFocus={onPrefetchIntegrations}
-            title={isCollapsed ? 'BMs & Clientes' : undefined}
+            onClick={() => setActiveTab('perfil')}
+            onMouseEnter={onPrefetchProfile}
+            onFocus={onPrefetchProfile}
+            title={isCollapsed ? 'Perfil' : undefined}
             className={`w-full flex items-center ${
               isCollapsed ? 'justify-center p-3' : 'gap-3 px-3 py-2.5'
             } rounded-lg text-sm font-semibold transition-all cursor-pointer ${
-              activeTab === 'integracoes'
+              activeTab === 'perfil'
                 ? 'bg-brand-neon text-black font-bold shadow-md shadow-brand-neon/20'
                 : 'text-zinc-300 hover:bg-zinc-800/60 hover:text-white'
             }`}
           >
-            <Building2 className="w-4 h-4 shrink-0" />
-            {!isCollapsed && <span>BMs & Clientes</span>}
+            <UserCircle className="w-4 h-4 shrink-0" />
+            {!isCollapsed && <span>Perfil</span>}
           </button>
         </nav>
       </div>

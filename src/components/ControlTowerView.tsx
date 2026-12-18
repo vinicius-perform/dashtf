@@ -37,6 +37,13 @@ import {
   saveControlTowerSnapshot,
   sortByHealthPriority
 } from '../services/carteiraEngine';
+import {
+  evaluateInvestmentHealth,
+  getAccountMtdMetaSnapshot,
+  getCurrentBrtMonthInfo,
+  getGoalsInvestmentSnapshot,
+  isFullCurrentMonthRange
+} from '../services/investmentHealthEngine';
 import { getSavedMetaConfig } from '../services/metaCore';
 import {
   DEFAULT_ALERT_DAYS_THRESHOLD,
@@ -46,9 +53,13 @@ import {
 } from '../services/clientConfigService';
 import { formatCurrency } from '../utils/formatters';
 import { AccountHealthCard } from './AccountHealthCard';
+import { matchesManagerName } from '../services/userManagementService';
 
 const ClientConfigModal = React.lazy(() =>
   import('./ClientConfigModal').then(m => ({ default: m.ClientConfigModal }))
+);
+const InvestmentHealthDrawer = React.lazy(() =>
+  import('./InvestmentHealthDrawer').then(m => ({ default: m.InvestmentHealthDrawer }))
 );
 
 const SELECTED_MANAGER_STORAGE_KEY = 'dashtf_selected_manager_v1';
@@ -60,6 +71,8 @@ interface ControlTowerViewProps {
   extraBms?: BmConnection[];
   accountTokenMap?: Record<string, string>;
   refreshNonce?: number;
+  isManagerRestricted?: boolean;
+  lockedManagerName?: string | null;
   onSyncStateChange?: (loading: boolean, progress?: { done: number; total: number } | null) => void;
   onSyncComplete?: () => void;
   onNavigateTab?: (tab: 'gerenciador' | 'integracoes') => void;
@@ -70,6 +83,7 @@ type QuickFilter =
   | 'criticos'
   | 'atencao'
   | 'saudaveis'
+  | 'roas_low'
   | 'cpl_high'
   | 'prepay_low'
   | 'zero_today'
@@ -77,6 +91,7 @@ type QuickFilter =
 
 type SortOption =
   | 'priority'
+  | 'roas_asc'
   | 'spend_desc'
   | 'remaining_asc'
   | 'cpl_desc'
@@ -89,6 +104,8 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
   extraBms = [],
   accountTokenMap,
   refreshNonce = 0,
+  isManagerRestricted = false,
+  lockedManagerName = null,
   onSyncStateChange,
   onSyncComplete,
   onNavigateTab
@@ -135,6 +152,13 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
   const [copiedChargeId, setCopiedChargeId] = useState<string | null>(null);
   const [refreshingAccountIds, setRefreshingAccountIds] = useState<Record<string, boolean>>({});
   const refreshingIdsRef = useRef<Set<string>>(new Set());
+
+  // Toggle Side Panel de Saúde do Investimento (sempre MTD "Este mês")
+  const [investmentDrawerAccountId, setInvestmentDrawerAccountId] = useState<string | null>(null);
+  const [hasOpenedInvestmentDrawer, setHasOpenedInvestmentDrawer] = useState<boolean>(false);
+  const investmentDrawerAccountIdRef = useRef<string | null>(null);
+  investmentDrawerAccountIdRef.current = investmentDrawerAccountId;
+  const [isHydratingMtdDrawer, setIsHydratingMtdDrawer] = useState<boolean>(false);
 
   // Refs estáveis para evitar abortar/re-disparar sync da Meta API quando metadados secundários revalidam no Supabase
   const metaConfigRef = useRef(metaConfig);
@@ -204,6 +228,12 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
 
   // Se for primeiro acesso com > 35 contas e sem preferência salva, abre direto no primeiro gestor (Vinicius) para carregamento instantâneo
   useEffect(() => {
+    if (isManagerRestricted) {
+      if (lockedManagerName && selectedManager !== lockedManagerName) {
+        setSelectedManager(lockedManagerName);
+      }
+      return;
+    }
     if (managerOptions.length === 0) {
       if (selectedManager !== 'ALL') setSelectedManager('ALL');
       return;
@@ -217,19 +247,30 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
     if (selectedManager !== 'ALL' && !managerOptions.some(m => m.name === selectedManager)) {
       setSelectedManager('ALL');
     }
-  }, [managerOptions, selectedManager, accounts.length]);
+  }, [managerOptions, selectedManager, accounts.length, isManagerRestricted, lockedManagerName]);
 
   const handleSelectManager = useCallback((mgr: string) => {
+    if (isManagerRestricted) return;
     hasExplicitManagerPrefRef.current = true;
     setSelectedManager(mgr);
     setSelectedBm('ALL');
     try {
       localStorage.setItem(SELECTED_MANAGER_STORAGE_KEY, mgr);
     } catch {}
-  }, []);
+  }, [isManagerRestricted]);
 
   // Sincronização inteligente: só consulta na Meta API as contas do gestor selecionado (escala 92+ contas!)
+  // Para gestores restritos, bloqueia estritamente às contas vinculadas ao seu manager_name (fail-closed).
   const accountsToSync = useMemo(() => {
+    if (isManagerRestricted) {
+      if (!isConfigsReady || !lockedManagerName) {
+        return [];
+      }
+      return accounts.filter(acc =>
+        matchesManagerName(clientConfigsMap[acc.id]?.manager_name, lockedManagerName)
+      );
+    }
+
     if (selectedManager === 'ALL' || managerOptions.length === 0) {
       return accounts;
     }
@@ -237,7 +278,15 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
       const mgr = clientConfigsMap[acc.id]?.manager_name?.trim() || 'Sem gestor';
       return mgr === selectedManager;
     });
-  }, [accounts, clientConfigsMap, selectedManager, managerOptions.length]);
+  }, [
+    accounts,
+    clientConfigsMap,
+    selectedManager,
+    managerOptions.length,
+    isManagerRestricted,
+    isConfigsReady,
+    lockedManagerName
+  ]);
 
   const accountsToSyncRef = useRef(accountsToSync);
   accountsToSyncRef.current = accountsToSync;
@@ -275,8 +324,25 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
       // Hidratação instantânea SWR (0ms) via snapshot persistido em localStorage
       const snapshotEntry = !force ? getControlTowerSnapshotEntry(snapshotKey) : null;
       if (snapshotEntry && snapshotEntry.items.length > 0) {
-        setItems(snapshotEntry.items);
-        // Snapshot fresco (< 3 min): abertura / troca de aba ou gestor em 0ms sem nenhuma chamada de rede!
+        const hydratedSnapshotItems = snapshotEntry.items.map(it => {
+          const goalsSnap = getGoalsInvestmentSnapshot(
+            it.id,
+            clientConfigsMapRef.current[it.id]?.investment_health
+          );
+          if (!goalsSnap) return it;
+          const mtdMeta = getAccountMtdMetaSnapshot(it.id, goalsSnap.month_key);
+          return {
+            ...it,
+            investment_health: evaluateInvestmentHealth({
+              snapshot: goalsSnap,
+              mtdMeta,
+              metaCpl: it.meta_cpl,
+              avgDailySpend7d: it.avg_daily_spend_7d
+            })
+          };
+        });
+        setItems(hydratedSnapshotItems);
+        // Snapshot fresco (< 60s): abertura / troca de aba ou gestor em 0ms sem nenhuma chamada de rede!
         if (snapshotEntry.isFresh) {
           setIsSyncing(false);
           setProgress(null);
@@ -382,6 +448,8 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
     let criticos = 0;
     let atencao = 0;
     let saudaveis = 0;
+    let roasLow = 0;
+    let hasInvestmentHealthAny = false;
     let cplHigh = 0;
     let prepayLow = 0;
     let zeroToday = 0;
@@ -397,6 +465,10 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
       else if (item.health_level === 'ATENCAO') atencao++;
       else saudaveis++;
 
+      if (item.investment_health) {
+        hasInvestmentHealthAny = true;
+        if (item.investment_health.level === 'CRITICO') roasLow++;
+      }
       if (isCplHigh(item)) cplHigh++;
       if (item.is_prepay_account) prepayOnly++;
       if (isPrepayLow(item)) prepayLow++;
@@ -408,6 +480,8 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
       criticos,
       atencao,
       saudaveis,
+      roasLow,
+      hasInvestmentHealthAny,
       cplHigh,
       prepayLow,
       zeroToday,
@@ -422,6 +496,7 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
       if (quickFilter === 'criticos' && item.health_level !== 'CRITICO') return false;
       if (quickFilter === 'atencao' && item.health_level !== 'ATENCAO') return false;
       if (quickFilter === 'saudaveis' && item.health_level !== 'SAUDAVEL') return false;
+      if (quickFilter === 'roas_low' && item.investment_health?.level !== 'CRITICO') return false;
       if (quickFilter === 'cpl_high' && !isCplHigh(item)) return false;
       if (quickFilter === 'prepay_low' && !isPrepayLow(item)) return false;
       if (quickFilter === 'zero_today' && !isZeroSpendToday(item)) return false;
@@ -458,6 +533,11 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
 
     return [...filteredItems].sort((a, b) => {
       switch (sortBy) {
+        case 'roas_asc': {
+          const rA = a.investment_health ? a.investment_health.roas_actual : 9999;
+          const rB = b.investment_health ? b.investment_health.roas_actual : 9999;
+          return rA - rB;
+        }
         case 'spend_desc':
           return b.spend - a.spend;
         case 'remaining_asc': {
@@ -689,6 +769,89 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
     [dateRange, isConfigsReady, snapshotKey]
   );
 
+  const hydrateMtdForInvestmentDrawer = useCallback(
+    async (targetItem: MetaAccountCarteiraItem, forceMetaFetch = false) => {
+      const monthInfo = getCurrentBrtMonthInfo();
+      const mtdRange = {
+        startDate: monthInfo.monthStartIso,
+        endDate: monthInfo.todayIso
+      };
+
+      setIsHydratingMtdDrawer(true);
+      try {
+        if (forceMetaFetch) {
+          clearAccountCarteiraCache(targetItem.id);
+        }
+        const existingAcc = accountsToSyncRef.current.find(a => a.id === targetItem.id);
+        const targetAcc: MetaAdAccount = existingAcc || {
+          id: targetItem.id,
+          raw_id: targetItem.raw_id,
+          name: targetItem.name,
+          account_status: targetItem.account_status,
+          disable_reason: targetItem.disable_reason,
+          currency: targetItem.currency,
+          timezone_name: targetItem.timezone_name,
+          business_id: targetItem.business_id,
+          business_name: targetItem.business_name,
+          is_prepay_account: targetItem.is_prepay_account,
+          funding_source: targetItem.funding_source,
+          funding_source_details: targetItem.funding_source_details,
+          balance: targetItem.balance,
+          amount_spent: targetItem.amount_spent,
+          spend_cap: targetItem.spend_cap
+        };
+
+        const activeConfig = metaConfigRef.current || getSavedMetaConfig();
+        const mtdList = await fetchCarteiraAccounts(activeConfig, [targetAcc], mtdRange, {
+          forceRefresh: false,
+          extraBms: extraBmsRef.current,
+          accountTokenMap: accountTokenMapRef.current,
+          clientConfigsMap: isConfigsReady ? clientConfigsMapRef.current : undefined
+        });
+
+        const mtdItem = mtdList[0];
+        if (mtdItem?.investment_health) {
+          setItems(prev => {
+            const next = prev.map(it =>
+              it.id === mtdItem.id
+                ? { ...it, investment_health: mtdItem.investment_health }
+                : it
+            );
+            saveControlTowerSnapshot(snapshotKey, next);
+            return next;
+          });
+        }
+      } catch (err) {
+        console.warn(`Aviso ao hidratar MTD de Saúde do Investimento (${targetItem.id}):`, err);
+      } finally {
+        setIsHydratingMtdDrawer(false);
+      }
+    },
+    [isConfigsReady, snapshotKey]
+  );
+
+  const handleToggleInvestmentHealth = useCallback(
+    (targetItem: MetaAccountCarteiraItem) => {
+      const isClosing = investmentDrawerAccountIdRef.current === targetItem.id;
+      const nextId = isClosing ? null : targetItem.id;
+      if (nextId) setHasOpenedInvestmentDrawer(true);
+      setInvestmentDrawerAccountId(nextId);
+      if (nextId && !isFullCurrentMonthRange(dateRange.startDate, dateRange.endDate)) {
+        // Garante breakdown MTD ao vivo mesmo quando o filtro do topo estiver em Ontem / 7d
+        hydrateMtdForInvestmentDrawer(targetItem, false);
+      }
+    },
+    [dateRange.startDate, dateRange.endDate, hydrateMtdForInvestmentDrawer]
+  );
+
+  const activeInvestmentDrawerItem = useMemo(
+    () =>
+      investmentDrawerAccountId
+        ? items.find(it => it.id === investmentDrawerAccountId) ?? null
+        : null,
+    [items, investmentDrawerAccountId]
+  );
+
   const openConfigModal = useCallback((
     item: MetaAccountCarteiraItem,
     focus: 'claude_url' | 'meta_cpl' | 'general' = 'general'
@@ -836,58 +999,75 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
 
       {/* 2. BARRA DE GESTORES + FILTROS RÁPIDOS + BM + ORDENAÇÃO + BUSCA */}
       <div className="bg-zinc-50/90 border border-zinc-200/90 rounded-2xl p-3.5 space-y-3">
-        {managerOptions.length > 0 && (
+        {isManagerRestricted ? (
           <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-zinc-200/80">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-extrabold text-zinc-500 uppercase tracking-wider mr-1">
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-extrabold text-zinc-500 uppercase tracking-wider">
                 <Users className="w-3.5 h-3.5 text-zinc-700" />
-                <span>Gestor:</span>
+                <span>Sua carteira:</span>
               </span>
-              <button
-                type="button"
-                onClick={() => handleSelectManager('ALL')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                  selectedManager === 'ALL'
-                    ? 'bg-zinc-900 text-brand-neon shadow-sm'
-                    : 'bg-white border border-zinc-200 text-zinc-700 hover:border-zinc-400 hover:text-zinc-950'
-                }`}
-              >
-                <span>Todos os gestores</span>
-                <span
-                  className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${
-                    selectedManager === 'ALL' ? 'bg-white/15 text-brand-neon' : 'bg-zinc-100 text-zinc-500'
-                  }`}
-                >
-                  {accounts.length}
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold bg-zinc-900 text-brand-neon shadow-sm">
+                <span>{lockedManagerName || 'Sem vínculo'}</span>
+                <span className="px-1.5 py-0.2 rounded text-[10px] font-bold bg-white/15 text-brand-neon">
+                  {accountsToSync.length}
                 </span>
-              </button>
-
-              {managerOptions.map(mgr => {
-                const active = selectedManager === mgr.name;
-                return (
-                  <button
-                    key={mgr.name}
-                    type="button"
-                    onClick={() => handleSelectManager(mgr.name)}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                      active
-                        ? 'bg-zinc-900 text-brand-neon shadow-sm'
-                        : 'bg-white border border-zinc-200 text-zinc-700 hover:border-zinc-400 hover:text-zinc-950'
-                    }`}
-                  >
-                    <span>{mgr.name}</span>
-                    <span
-                      className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${
-                        active ? 'bg-white/15 text-brand-neon' : 'bg-zinc-100 text-zinc-500'
-                      }`}
-                    >
-                      {mgr.count}
-                    </span>
-                  </button>
-                );
-              })}
+              </span>
             </div>
           </div>
+        ) : (
+          managerOptions.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-zinc-200/80">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-extrabold text-zinc-500 uppercase tracking-wider mr-1">
+                  <Users className="w-3.5 h-3.5 text-zinc-700" />
+                  <span>Gestor:</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleSelectManager('ALL')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    selectedManager === 'ALL'
+                      ? 'bg-zinc-900 text-brand-neon shadow-sm'
+                      : 'bg-white border border-zinc-200 text-zinc-700 hover:border-zinc-400 hover:text-zinc-950'
+                  }`}
+                >
+                  <span>Todos os gestores</span>
+                  <span
+                    className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${
+                      selectedManager === 'ALL' ? 'bg-white/15 text-brand-neon' : 'bg-zinc-100 text-zinc-500'
+                    }`}
+                  >
+                    {accounts.length}
+                  </span>
+                </button>
+
+                {managerOptions.map(mgr => {
+                  const active = selectedManager === mgr.name;
+                  return (
+                    <button
+                      key={mgr.name}
+                      type="button"
+                      onClick={() => handleSelectManager(mgr.name)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        active
+                          ? 'bg-zinc-900 text-brand-neon shadow-sm'
+                          : 'bg-white border border-zinc-200 text-zinc-700 hover:border-zinc-400 hover:text-zinc-950'
+                      }`}
+                    >
+                      <span>{mgr.name}</span>
+                      <span
+                        className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${
+                          active ? 'bg-white/15 text-brand-neon' : 'bg-zinc-100 text-zinc-500'
+                        }`}
+                      >
+                        {mgr.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )
         )}
 
         {isSyncing && progress && progress.total > 0 && (
@@ -916,6 +1096,9 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
                 { id: 'criticos', label: 'Críticos', count: stats.criticos, tone: 'red' },
                 { id: 'atencao', label: 'Atenção', count: stats.atencao, tone: 'amber' },
                 { id: 'saudaveis', label: 'Saudáveis', count: stats.saudaveis, tone: 'emerald' },
+                ...(stats.hasInvestmentHealthAny
+                  ? [{ id: 'roas_low' as QuickFilter, label: 'ROAS < 7x', count: stats.roasLow, tone: 'red' }]
+                  : []),
                 { id: 'cpl_high', label: 'CPL alto', count: stats.cplHigh, tone: 'amber' },
                 { id: 'prepay_low', label: 'Pré-pago baixo', count: stats.prepayLow, tone: 'orange' },
                 { id: 'zero_today', label: 'Sem entrega hoje', count: stats.zeroToday, tone: 'rose' },
@@ -987,6 +1170,7 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
                 className="bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 rounded-xl pl-8 pr-6 py-2 text-xs text-zinc-800 font-medium outline-none transition-colors cursor-pointer"
               >
                 <option value="priority">Prioridade (Crítico → Saudável)</option>
+                <option value="roas_asc">Menor ROAS (Saúde do Investimento)</option>
                 <option value="spend_desc">Maior investimento</option>
                 <option value="remaining_asc">Menor saldo (dias)</option>
                 <option value="cpl_desc">Maior CPL</option>
@@ -1019,13 +1203,25 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
       </div>
 
       {/* 3. GRID DE CARDS DE SAÚDE DAS CONTAS */}
-      {isSyncing && items.length === 0 ? (
+      {(isSyncing && items.length === 0) || (isManagerRestricted && !isConfigsReady) ? (
         <div className="py-20 bg-zinc-50/70 border border-zinc-200 rounded-2xl flex flex-col items-center justify-center gap-3 text-zinc-600">
           <div className="w-7 h-7 border-2 border-zinc-900 border-t-transparent rounded-full animate-spin" />
           <span className="text-xs font-semibold">
             Verificando saúde das contas na Meta API
             {progress && progress.total > 0 ? ` (${progress.done}/${progress.total})` : ''}...
           </span>
+        </div>
+      ) : isManagerRestricted && accountsToSync.length === 0 ? (
+        <div className="py-16 bg-zinc-50/70 border border-zinc-200 rounded-2xl flex flex-col items-center justify-center text-center gap-2.5 px-6">
+          <Users className="w-9 h-9 text-zinc-400" />
+          <p className="text-sm font-bold text-zinc-900">
+            {lockedManagerName
+              ? `Nenhuma conta ativa vinculada à carteira de ${lockedManagerName}.`
+              : 'Nenhuma carteira de gestor vinculada ao seu usuário.'}
+          </p>
+          <p className="text-xs text-zinc-500 max-w-md">
+            Fale com o supervisor caso suas contas ainda não tenham sido sincronizadas para o seu perfil.
+          </p>
         </div>
       ) : accounts.length === 0 ? (
         <div className="py-16 bg-zinc-50/70 border border-zinc-200 rounded-2xl flex flex-col items-center justify-center text-center gap-3 px-6">
@@ -1034,9 +1230,11 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
             Nenhuma conta de cliente conectada ainda.
           </p>
           <p className="text-xs text-zinc-500 max-w-md">
-            Adicione suas BMs e selecione as contas de anúncios que deseja monitorar na Torre de Controle.
+            {isManagerRestricted
+              ? 'Aguarde o supervisor conectar as BMs e contas da agência.'
+              : 'Adicione suas BMs e selecione as contas de anúncios que deseja monitorar na Torre de Controle.'}
           </p>
-          {onNavigateTab && (
+          {!isManagerRestricted && onNavigateTab && (
             <button
               type="button"
               onClick={() => onNavigateTab('integracoes')}
@@ -1071,7 +1269,9 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
               zeroToday={isZeroSpendToday(item)}
               isCopiedCharge={copiedChargeId === item.id}
               isRefreshing={Boolean(refreshingAccountIds[item.id])}
+              isInvestmentHealthOpen={investmentDrawerAccountId === item.id}
               onRefreshAccount={handleRefreshSingleAccount}
+              onOpenInvestmentHealth={handleToggleInvestmentHealth}
               onCopyRecharge={handleCopyRechargeMessage}
               onOpenConfig={openConfigModal}
             />
@@ -1104,6 +1304,18 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
         </div>
       </div>
 
+      {/* Toggle Side Panel de Saúde do Investimento (mantido montado após 1ª abertura para transição suave ao fechar) */}
+      {hasOpenedInvestmentDrawer && (
+        <Suspense fallback={null}>
+          <InvestmentHealthDrawer
+            item={activeInvestmentDrawerItem}
+            isHydratingMtd={isHydratingMtdDrawer}
+            onRefreshMtd={it => hydrateMtdForInvestmentDrawer(it, true)}
+            onClose={() => setInvestmentDrawerAccountId(null)}
+          />
+        </Suspense>
+      )}
+
       {/* Modal Rápido de Configuração do Projeto (lazy-loaded sob demanda) */}
       {configModalAccount && (
         <Suspense fallback={null}>
@@ -1111,6 +1323,7 @@ export const ControlTowerView: React.FC<ControlTowerViewProps> = React.memo(({
             isOpen={Boolean(configModalAccount)}
             account={configModalAccount}
             focusField={configModalFocus}
+            lockedManagerName={isManagerRestricted ? lockedManagerName : null}
             onClose={() => setConfigModalAccount(null)}
             onSaved={handleConfigSaved}
           />

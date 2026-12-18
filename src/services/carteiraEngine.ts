@@ -36,6 +36,14 @@ import {
   DEFAULT_META_TAX_PERCENT
 } from './financeiroService';
 import { getDateInAccountTimezone } from '../utils/timezone';
+import {
+  evaluateInvestmentHealth,
+  getAccountMtdMetaSnapshot,
+  getCurrentBrtMonthInfo,
+  getGoalsInvestmentSnapshot,
+  isFullCurrentMonthRange,
+  saveAccountMtdMetaSnapshot
+} from './investmentHealthEngine';
 
 // ============================================================================
 // CONSTANTES DE ESCALA, META BATCH API E CACHE SWR (20–90+ CONTAS ULTRA-RÁPIDO)
@@ -2403,6 +2411,65 @@ export async function fetchCarteiraAccounts(
         sync_error: syncError
       });
 
+      // 7B. Saúde do Investimento (SEMPRE "Este mês" / MTD — independente do filtro de data do topo)
+      const currentMonthInfo = getCurrentBrtMonthInfo();
+      const isCurrentMonthSelected = isFullCurrentMonthRange(parsedRange.since, parsedRange.until);
+
+      if (isCurrentMonthSelected && !syncError) {
+        saveAccountMtdMetaSnapshot({
+          account_id: normId,
+          month_key: currentMonthInfo.monthKey,
+          spend,
+          conversion_spend: consolidated.conversionSpend,
+          profile_traffic_spend: consolidated.profileTrafficSpend,
+          leads: effectiveLeadsCount,
+          cpl: effectiveCpl,
+          followers_gained: consolidated.followersGained,
+          cps: consolidated.cps,
+          avg_daily_spend_7d: avgDailySpend7d,
+          updated_at: new Date().toISOString()
+        });
+      }
+
+      const goalsInvSnapshot = getGoalsInvestmentSnapshot(normId, clientCfg?.investment_health);
+      let investmentHealth = null;
+      if (goalsInvSnapshot) {
+        let mtdGoalsLeadsTotal = 0;
+        if (accountGoalsLeadsByDate) {
+          Object.entries(accountGoalsLeadsByDate).forEach(([dateKey, leadsVal]) => {
+            if (
+              dateKey >= currentMonthInfo.monthStartIso &&
+              dateKey <= currentMonthInfo.todayIso
+            ) {
+              mtdGoalsLeadsTotal += leadsVal;
+            }
+          });
+        }
+        const mtdMeta = isCurrentMonthSelected && !syncError
+          ? {
+              account_id: normId,
+              month_key: currentMonthInfo.monthKey,
+              spend,
+              conversion_spend: consolidated.conversionSpend,
+              profile_traffic_spend: consolidated.profileTrafficSpend,
+              leads: effectiveLeadsCount,
+              cpl: effectiveCpl,
+              followers_gained: consolidated.followersGained,
+              cps: consolidated.cps,
+              avg_daily_spend_7d: avgDailySpend7d,
+              updated_at: new Date().toISOString()
+            }
+          : getAccountMtdMetaSnapshot(normId, goalsInvSnapshot.month_key);
+
+        investmentHealth = evaluateInvestmentHealth({
+          snapshot: goalsInvSnapshot,
+          mtdMeta,
+          mtdGoalsLeads: mtdGoalsLeadsTotal > 0 ? mtdGoalsLeadsTotal : null,
+          metaCpl,
+          avgDailySpend7d
+        });
+      }
+
       completedCount++;
       if (options?.onProgress && (didNetworkFetch || completedCount === totalAccounts)) {
         options.onProgress(completedCount, totalAccounts, clientCfg?.display_name || effectiveAccount.name);
@@ -2472,6 +2539,7 @@ export async function fetchCarteiraAccounts(
         health_level: health.health_level,
         health_score: health.health_score,
         health_reasons: health.health_reasons,
+        investment_health: investmentHealth,
         sync_error: syncError
       };
 

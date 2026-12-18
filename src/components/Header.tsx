@@ -1,8 +1,13 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { RefreshCw, AlertTriangle } from 'lucide-react';
 import { DateRangePicker, DateRange } from './DateRangePicker';
 import { MetaAdAccount, MetaConfig } from '../types/meta';
 import { getTokenExpirationInfo } from '../services/metaOAuthService';
+import {
+  getAvatarPreset,
+  resolveUserProfile,
+  UserProfilePreferences
+} from '../services/userProfileService';
 
 interface HeaderProps {
   activeTab: string;
@@ -20,7 +25,10 @@ interface HeaderProps {
   onOpenDebug: () => void;
   lastUpdatedTime?: string;
   session?: any;
+  isAdmin?: boolean;
+  userProfile?: UserProfilePreferences;
   onNavigateIntegrations?: () => void;
+  onNavigateProfile?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = React.memo(({
@@ -35,42 +43,25 @@ export const Header: React.FC<HeaderProps> = React.memo(({
   syncProgress,
   lastUpdatedTime,
   session,
-  onNavigateIntegrations
+  isAdmin = true,
+  userProfile,
+  onNavigateIntegrations,
+  onNavigateProfile
 }) => {
   const displayTimestamp = lastUpdatedTime || new Date().toLocaleString('pt-BR');
   const activeTimezone =
     accounts.find(a => a.id === selectedAccountId)?.timezone_name || 'America/Sao_Paulo';
   const tokenExp = getTokenExpirationInfo(metaConfig.tokenExpiresAt, metaConfig.tokenSource);
 
-  const user = session?.user;
-  const userEmail: string = user?.email || '';
-  const userName: string =
-    user?.user_metadata?.name || user?.name || (userEmail ? userEmail.split('@')[0] : 'Usuário');
-  const displayUsername = userEmail ? userEmail.split('@')[0] : userName.toLowerCase().replace(/\s+/g, '');
+  const resolvedProfile = userProfile || resolveUserProfile(session);
+  const [avatarError, setAvatarError] = useState(false);
 
-  const userInitials = (() => {
-    if (user?.user_metadata?.name || user?.name) {
-      const parts = (user.user_metadata?.name || user.name).trim().split(/\s+/);
-      if (parts.length >= 2) {
-        return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
-      }
-      return parts[0].slice(0, 2).toUpperCase();
-    }
-    if (userEmail) {
-      const prefix = userEmail.split('@')[0];
-      const dotParts = prefix.split(/[\._\-]/);
-      if (dotParts.length >= 2) {
-        return (dotParts[0][0] + dotParts[1][0]).toUpperCase();
-      }
-      return prefix.slice(0, 2).toUpperCase();
-    }
-    return 'AN';
-  })();
+  useEffect(() => {
+    setAvatarError(false);
+  }, [resolvedProfile.avatar_url]);
 
-  const userRole = (user?.user_metadata?.role || user?.role || 'admin').toLowerCase();
-  const isSuper = userEmail.toLowerCase().includes('viniciusmarinhods');
-  const isAdmin = userRole === 'admin' || userEmail.toLowerCase().includes('dottech.ai') || isSuper;
-  const roleSubtitle = isSuper ? 'Supervisor' : isAdmin ? 'Administrador' : 'Gestor de Tráfego';
+  const avatarPreset = getAvatarPreset(resolvedProfile.avatar_preset_id);
+  const showPhoto = Boolean(resolvedProfile.avatar_url && !avatarError);
 
   return (
     <header className="bg-white border-b border-zinc-200/90 px-6 py-4 space-y-3.5 sticky top-0 z-30">
@@ -80,17 +71,23 @@ export const Header: React.FC<HeaderProps> = React.memo(({
           <h1 className="text-xl font-extrabold text-zinc-900 tracking-tight flex items-center gap-3">
             {activeTab === 'gerenciador' && 'Torre de Controle'}
             {activeTab === 'integracoes' && 'BMs & Clientes'}
+            {activeTab === 'usuarios' && 'Usuários'}
+            {activeTab === 'perfil' && 'Perfil'}
           </h1>
           <p className="text-xs text-zinc-500 mt-0.5">
             {activeTab === 'gerenciador'
               ? `Saúde das contas em tempo real • Última atualização: ${displayTimestamp}`
-              : 'Conecte seu Facebook e gerencie as contas monitoradas na Torre de Controle'}
+              : activeTab === 'integracoes'
+              ? 'Conecte seu Facebook e gerencie as contas monitoradas na Torre de Controle'
+              : activeTab === 'usuarios'
+              ? 'Cadastre gestores vinculados ao Supabase e controle o acesso às carteiras'
+              : 'Personalize seu nome, cargo e foto exibidos no topo do painel'}
           </p>
         </div>
 
         {/* Right Area: Aviso discreto de expiração do token + Perfil */}
         <div className="flex items-center gap-3">
-          {(tokenExp.status === 'EXPIRING_SOON' || tokenExp.status === 'EXPIRED') && (
+          {isAdmin && (tokenExp.status === 'EXPIRING_SOON' || tokenExp.status === 'EXPIRED') && (
             <button
               type="button"
               onClick={onNavigateIntegrations}
@@ -106,15 +103,39 @@ export const Header: React.FC<HeaderProps> = React.memo(({
             </button>
           )}
 
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-full bg-zinc-900 text-brand-neon font-black flex items-center justify-center text-xs shadow-sm">
-              {userInitials}
+          <button
+            type="button"
+            onClick={onNavigateProfile}
+            title="Personalizar perfil"
+            className={`flex items-center gap-2.5 px-2 py-1 rounded-xl transition-colors cursor-pointer ${
+              activeTab === 'perfil'
+                ? 'bg-zinc-100 ring-1 ring-zinc-300/80'
+                : 'hover:bg-zinc-100/80'
+            }`}
+          >
+            {showPhoto ? (
+              <img
+                src={resolvedProfile.avatar_url!}
+                alt={resolvedProfile.display_name}
+                onError={() => setAvatarError(true)}
+                className="w-8 h-8 rounded-full object-cover border border-zinc-200 shadow-sm shrink-0"
+              />
+            ) : (
+              <div
+                className={`w-8 h-8 rounded-full font-black flex items-center justify-center text-xs shadow-sm shrink-0 ${avatarPreset.bgClass} ${avatarPreset.textClass}`}
+              >
+                {resolvedProfile.avatar_initials}
+              </div>
+            )}
+            <div className="hidden sm:flex flex-col text-left leading-tight">
+              <span className="text-xs font-bold text-zinc-900 max-w-[170px] truncate">
+                {resolvedProfile.display_name}
+              </span>
+              <span className="text-[10px] text-zinc-500 max-w-[170px] truncate">
+                {resolvedProfile.role_title}
+              </span>
             </div>
-            <div className="hidden sm:flex flex-col text-left">
-              <span className="text-xs font-bold text-zinc-900">{displayUsername}</span>
-              <span className="text-[10px] text-zinc-500">{roleSubtitle}</span>
-            </div>
-          </div>
+          </button>
         </div>
       </div>
 
