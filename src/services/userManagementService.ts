@@ -157,25 +157,38 @@ export function resolveUserAccess(session: any): UserAccessContext {
   };
 }
 
-async function getValidSupabaseJwt(): Promise<string | null> {
+async function getValidSupabaseJwt(forceRefresh = false): Promise<string | null> {
   try {
+    if (forceRefresh) {
+      const { data, error } = await supabase.auth.refreshSession();
+      if (!error && data?.session?.access_token && data.session.access_token !== 'system_authenticated') {
+        return data.session.access_token;
+      }
+      return null;
+    }
+
     const { data } = await supabase.auth.getSession();
-    const token = data?.session?.access_token;
-    if (token && token !== 'system_authenticated') {
-      return token;
+    const session = data?.session;
+    if (session?.access_token && session.access_token !== 'system_authenticated') {
+      const expiresAtMs = (session.expires_at || 0) * 1000;
+      // Se o token já expirou ou expira em menos de 60s, renova automaticamente antes de chamar a função
+      if (expiresAtMs > 0 && expiresAtMs - Date.now() < 60_000) {
+        const refreshed = await supabase.auth.refreshSession().catch(() => null);
+        const nextToken = refreshed?.data?.session?.access_token;
+        if (nextToken && nextToken !== 'system_authenticated') {
+          return nextToken;
+        }
+      }
+      return session.access_token;
     }
   } catch {}
   return null;
 }
 
-async function invokeManageUsers<T = any>(payload: Record<string, unknown>): Promise<T> {
-  const jwt = await getValidSupabaseJwt();
-  if (!jwt) {
-    throw new Error(
-      'Sessão do Supabase Auth não encontrada. Faça login novamente com sua conta de supervisor.'
-    );
-  }
-
+async function postManageUsers(jwt: string, payload: Record<string, unknown>): Promise<{
+  response: Response;
+  parsed: any;
+}> {
   let response: Response;
   try {
     response = await fetch(`${SUPABASE_URL}/functions/v1/manage-users`, {
@@ -199,6 +212,27 @@ async function invokeManageUsers<T = any>(payload: Record<string, unknown>): Pro
     parsed = rawText ? JSON.parse(rawText) : null;
   } catch {
     parsed = null;
+  }
+
+  return { response, parsed };
+}
+
+async function invokeManageUsers<T = any>(payload: Record<string, unknown>): Promise<T> {
+  const jwt = await getValidSupabaseJwt(false);
+  if (!jwt) {
+    throw new Error(
+      'Sessão do Supabase Auth expirada ou encerrada. Clique em "Entrar novamente" para renovar seu acesso.'
+    );
+  }
+
+  let { response, parsed } = await postManageUsers(jwt, payload);
+
+  // Se o servidor retornar 401 (JWT expirado/desatualizado), tenta renovar a sessão 1 vez silenciosamente
+  if (response.status === 401) {
+    const freshJwt = await getValidSupabaseJwt(true);
+    if (freshJwt && freshJwt !== jwt) {
+      ({ response, parsed } = await postManageUsers(freshJwt, payload));
+    }
   }
 
   if (response.status === 404) {

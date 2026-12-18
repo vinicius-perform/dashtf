@@ -39,6 +39,7 @@ import { deriveInitials, getAvatarPreset } from '../services/userProfileService'
 
 interface UsersViewProps {
   currentUserId?: string;
+  onRelogin?: () => void;
 }
 
 interface CreatedCredentialsBanner {
@@ -67,7 +68,7 @@ function formatLastAccess(iso: string | null): string {
   }
 }
 
-export const UsersView: React.FC<UsersViewProps> = ({ currentUserId }) => {
+export const UsersView: React.FC<UsersViewProps> = ({ currentUserId, onRelogin }) => {
   const [users, setUsers] = useState<ManagedUser[]>([]);
   const [portfolios, setPortfolios] = useState<ManagerPortfolioSummary[]>([]);
   const [totalActiveAccounts, setTotalActiveAccounts] = useState<number>(0);
@@ -470,14 +471,27 @@ export const UsersView: React.FC<UsersViewProps> = ({ currentUserId }) => {
               <p className="text-xs text-red-700">{loadError}</p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => loadData(false)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-white border border-red-200 text-red-700 hover:bg-red-100 cursor-pointer shrink-0"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Tentar novamente</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {onRelogin &&
+              /expirad|inv[aá]lid|sess[aã]o|login novamente/i.test(loadError) && (
+                <button
+                  type="button"
+                  onClick={onRelogin}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold bg-zinc-900 text-brand-neon hover:bg-zinc-800 cursor-pointer"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>Entrar novamente</span>
+                </button>
+              )}
+            <button
+              type="button"
+              onClick={() => loadData(false)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-white border border-red-200 text-red-700 hover:bg-red-100 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Tentar novamente</span>
+            </button>
+          </div>
         </div>
       )}
 

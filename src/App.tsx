@@ -669,7 +669,7 @@ export function App() {
     } catch {}
     clearCarteiraCache();
     clearCachedMultiBm();
-    await supabase.auth.signOut().catch(() => {});
+    await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
     setMetaConfig(getSavedMetaConfig());
     setAccounts([]);
     setAccountTokenMap({});
@@ -879,7 +879,7 @@ export function App() {
                 </div>
               }
             >
-              <UsersView currentUserId={session?.user?.id} />
+              <UsersView currentUserId={session?.user?.id} onRelogin={handleLogout} />
             </Suspense>
           )}
 
